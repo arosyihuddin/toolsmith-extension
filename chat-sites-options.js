@@ -3,6 +3,8 @@ const chatSiteList = document.getElementById("chatSiteList");
 const chatSiteFeedback = document.getElementById("chatSiteFeedback");
 const addChatSite = document.getElementById("addChatSite");
 const addDeepSeek = document.getElementById("addDeepSeek");
+const addArena = document.getElementById("addArena");
+const resetArenaSelectors = document.getElementById("resetArenaSelectors");
 const resetDeepSeekSelectors = document.getElementById("resetDeepSeekSelectors");
 const siteSelectors = chatSiteForm.querySelector("details");
 let editingChatSite = null;
@@ -27,6 +29,7 @@ function showChatSiteForm(site, trigger) {
     chatSiteForm.elements[field].value = site?.[field] || "";
   }
   resetDeepSeekSelectors.hidden = site?.origin !== DEEPSEEK_CHAT_SITE.origin;
+  resetArenaSelectors.hidden = site?.origin !== ARENA_CHAT_SITE.origin;
   siteSelectors.open = true;
   document.getElementById("chatSiteFormTitle").textContent = site?.id ? "Ubah situs" : "Tambah situs";
   chatSiteMessage("");
@@ -45,12 +48,35 @@ addDeepSeek.addEventListener("click", async () => {
   const saved = await saveChatSite(site, addDeepSeek);
   if (saved) document.getElementById(`open-${site.id}`)?.focus();
 });
+addArena.addEventListener("click", async () => {
+  const sites = await getCustomChatSites();
+  const existing = sites.find(({ origin }) =>
+    ["arena.ai", "lmarena.ai", "www.lmarena.ai"].includes(new URL(origin).hostname),
+  );
+  const site = {
+    ...ARENA_CHAT_SITE,
+    id: existing?.origin === ARENA_CHAT_SITE.origin
+      ? existing.id
+      : "chat-" + crypto.randomUUID(),
+    editor: existing?.editor || ARENA_CHAT_SITE.editor,
+    send: existing?.send || ARENA_CHAT_SITE.send,
+    toolbar: existing?.toolbar || "",
+  };
+  const saved = await saveChatSite(site, addArena);
+  if (saved) document.getElementById(`open-${site.id}`)?.focus();
+});
 document.getElementById("cancelChatSite").addEventListener("click", hideChatSiteForm);
 resetDeepSeekSelectors.addEventListener("click", () => {
   for (const field of CHAT_SITE_FIELDS) {
     chatSiteForm.elements[field].value = DEEPSEEK_CHAT_SITE[field] || "";
   }
   chatSiteMessage("Preset DeepSeek dimuat. Klik Simpan situs untuk menerapkannya.");
+});
+resetArenaSelectors.addEventListener("click", () => {
+  for (const field of CHAT_SITE_FIELDS) {
+    chatSiteForm.elements[field].value = ARENA_CHAT_SITE[field] || "";
+  }
+  chatSiteMessage("Preset Arena dimuat. Klik Simpan situs untuk menerapkannya.");
 });
 chatSiteForm.addEventListener("invalid", (event) => {
   if (siteSelectors.contains(event.target)) siteSelectors.open = true;

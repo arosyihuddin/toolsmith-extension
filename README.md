@@ -98,15 +98,17 @@ mentions were added.
 
 ### Add a chat site
 
-In **Pengaturan → Situs chat**, choose **Tambah DeepSeek** to install the
-preset directly, or **Tambah situs** to add another domain. A custom
-site needs CSS selectors for its message box, send button, and assistant
-responses. If the site has a stop button while generating, add its selector
-so Toolsmith can wait for the response to finish. Save, grant Chrome access
-to that site, and reload the chat tab. If a site changes its page layout,
-use **Ubah** to update its selectors. **Posisi tombol Toolsmith** can point
-to a container for the toggle. Leave this field blank for automatic placement.
-For DeepSeek, **Pakai preset DeepSeek** restores the default selectors in the form.
+In **Pengaturan → Situs chat**, choose **Tambah Arena** or **Tambah DeepSeek**
+to install a preset, or **Tambah situs** to add another domain. The Arena
+preset targets the current `arena.ai` domain and detects assistant rows in
+the transcript, including rendered `tool_call` code blocks. A custom site
+needs CSS selectors for its message box, send button, and assistant responses.
+If the site has a stop button while generating, add its selector so Toolsmith
+can wait for the response to finish. Save, grant Chrome access to that site,
+and reload the chat tab. If a site changes its page layout, use **Ubah** to
+update its selectors. **Posisi tombol Toolsmith** can point to a container
+for the toggle. Leave this field blank for automatic placement. Use
+**Pakai preset Arena** or **Pakai preset DeepSeek** to restore those selectors.
 
 ## Tool permissions
 

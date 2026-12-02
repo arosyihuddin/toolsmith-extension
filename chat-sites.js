@@ -7,6 +7,16 @@ const BUILT_IN_CHAT_SITES = {
 };
 
 const CHAT_SITE_FIELDS = ["editor", "send", "response", "stop", "toolbar"];
+const ARENA_CHAT_SITE = {
+  name: "Arena",
+  origin: "https://arena.ai",
+  editor: 'textarea:not([disabled]):not([readonly]), [contenteditable="true"]',
+  send: 'button[type="submit"], button[aria-label*="Send" i], button[data-testid*="send" i]',
+  response: 'ol[data-perf-target="transcript"] > div[class~="max-w-[800px]"]:not([class~="justify-end"])',
+  stop: 'button[aria-label*="Stop" i], button[data-testid*="stop" i], [role="button"][aria-label*="Stop" i]',
+  toolbar: "",
+};
+
 
 const OLD_DEEPSEEK_INPUT = "#chat-input";
 const OLD_DEEPSEEK_SEND = 'button[aria-label="Send message"], [data-testid="send-button"], [role="button"]:has(> .ds-icon > svg[viewBox="0 0 14 16"])';

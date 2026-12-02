@@ -469,7 +469,19 @@ function modelResponses() {
 
 function lastModelResponseEl() {
   const all = modelResponses();
-  return all.length ? all[all.length - 1] : null;
+  if (!all.length) return null;
+
+  if (location.hostname !== "arena.ai") {
+    return all[all.length - 1];
+  }
+
+  // Arena uses a column-reverse transcript, so its newest response is
+  // the visually lowest assistant row rather than the last DOM match.
+  return all.reduce((latest, element) =>
+    element.getBoundingClientRect().top > latest.getBoundingClientRect().top
+      ? element
+      : latest,
+  );
 }
 
 function lastModelResponseText() {

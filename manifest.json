@@ -1,11 +1,12 @@
 {
   "manifest_version": 3,
   "name": "Toolsmith",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Connect web AI chats (Gemini, Meta AI, Ptero) to your own machine through the Toolsmith MCP server.",
   "permissions": [
     "storage",
-    "identity"
+    "identity",
+    "scripting"
   ],
   "background": {
     "service_worker": "background.js"
@@ -27,9 +28,12 @@
         "https://gemini.google.com/*"
       ],
       "js": [
+        "chat-sites.js",
+        "server-aliases.js",
         "content.js"
       ],
       "css": [
+        "theme.css",
         "content.css"
       ],
       "run_at": "document_idle"
@@ -40,9 +44,12 @@
         "https://meta.ai/*"
       ],
       "js": [
+        "chat-sites.js",
+        "server-aliases.js",
         "content.js"
       ],
       "css": [
+        "theme.css",
         "content.css"
       ],
       "run_at": "document_idle"
@@ -53,9 +60,12 @@
         "https://www.ptero.pro/*"
       ],
       "js": [
+        "chat-sites.js",
+        "server-aliases.js",
         "content.js"
       ],
       "css": [
+        "theme.css",
         "content.css"
       ],
       "run_at": "document_idle"

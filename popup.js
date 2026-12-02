@@ -1,23 +1,6 @@
-const dotEl = document.getElementById("dot");
 const stateEl = document.getElementById("state");
-const metaEl = document.getElementById("meta");
-const connectBtn = document.getElementById("connect");
-const disconnectBtn = document.getElementById("disconnect");
-
-// Ask for access to the configured server's origin when it is
-// not one of the hosts built into the manifest (the server URL
-// is user-configurable in options).
-async function ensureHostPermission(serverUrl) {
-  try {
-    const parsedUrl = new URL(serverUrl);
-    const origin = parsedUrl.protocol + "//" + parsedUrl.hostname + "/*";
-    const has = await chrome.permissions.contains({ origins: [origin] });
-    if (!has) await chrome.permissions.request({ origins: [origin] });
-  } catch {
-    // Built-in hosts need no request; failures surface later as
-    // connection errors with a clearer message.
-  }
-}
+const listEl = document.getElementById("meta");
+const hintEl = document.getElementById("popupHint");
 
 function send(message) {
   return new Promise((resolve) => {
@@ -27,104 +10,73 @@ function send(message) {
   });
 }
 
-function hostOf(url) {
-  try {
-    return new URL(url).host;
-  } catch {
-    return url;
-  }
+async function getServers() {
+  const { servers } = await chrome.storage.local.get({ servers: [] });
+  return servers || [];
 }
 
-function render(status) {
-  dotEl.className = "dot";
-  if (status.state === "connected") {
-    dotEl.classList.add("connected");
-    stateEl.textContent = "Terhubung";
-    const info = status.serverInfo || {};
-    const server = info.serverInfo
-      ? `${info.serverInfo.name} ${info.serverInfo.version}`
-      : "Toolsmith";
-    metaEl.innerHTML = "";
-    const line1 = document.createElement("div");
-    line1.className = "mono";
-    line1.textContent = hostOf(status.serverUrl);
-    const line2 = document.createElement("div");
-    line2.textContent =
-      `${server} - ${status.toolCount} tool - ` +
-      (status.mode === "oauth" ? "OAuth" : "Bearer token");
-    metaEl.append(line1, line2);
-    connectBtn.hidden = true;
-    disconnectBtn.hidden = false;
-  } else if (status.state === "error") {
-    dotEl.classList.add("error");
-    stateEl.textContent = "Gagal terhubung";
-    metaEl.textContent = status.error || "";
-    connectBtn.hidden = false;
-    connectBtn.textContent = "Coba lagi";
-    disconnectBtn.hidden = false;
-  } else {
-    stateEl.textContent = "Belum terhubung";
-    metaEl.textContent = "Klik Connect untuk menghubungkan.";
-    connectBtn.hidden = false;
-    connectBtn.textContent = "Connect";
-    disconnectBtn.hidden = true;
-  }
-}
-
-async function refresh() {
+// One-time migration from the old single-server settings.
+async function migrateLegacy() {
   const { serverUrl } = await chrome.storage.local.get({ serverUrl: "" });
-  if (!serverUrl) {
-    dotEl.className = "dot";
-    stateEl.textContent = "URL server belum diatur";
-    metaEl.textContent = "Isi alamat server Toolsmith milikmu di Pengaturan.";
-    connectBtn.hidden = true;
-    disconnectBtn.hidden = true;
-    return;
+  if (!serverUrl) return;
+  const servers = await getServers();
+  if (!servers.some((s) => s.url === serverUrl)) {
+    servers.push({
+      id: "srv_" + crypto.getRandomValues(new Uint8Array(8)).map((b) => b.toString(16).padStart(2, "0")).join(""),
+      url: serverUrl,
+      label: "",
+      authMethod: "oauth",
+      token: "",
+    });
+    await chrome.storage.local.set({ servers });
   }
-  render({ state: "busy" });
-  dotEl.classList.add("busy");
-  stateEl.textContent = "Memeriksa...";
-  metaEl.textContent = "";
-  render(await send({ type: "toolsmith:status" }));
+  await chrome.storage.local.remove(["serverUrl", "authMethod", "token"]);
 }
 
-connectBtn.addEventListener("click", async () => {
-  const { serverUrl, authMethod } = await chrome.storage.local.get({
-    serverUrl: "",
-    authMethod: "",
-  });
-  if (!serverUrl) {
-    chrome.runtime.openOptionsPage();
+async function render() {
+  const servers = addServerAliases(await getServers());
+  if (!servers.length) {
+    stateEl.textContent = "Belum ada server.";
+    hintEl.textContent = "Tambahkan endpoint MCP dari Pengaturan.";
+    hintEl.hidden = false;
     return;
   }
-  await ensureHostPermission(serverUrl);
-  if (authMethod === "bearer") {
-    await refresh();
-    return;
-  }
-  connectBtn.disabled = true;
-  dotEl.className = "dot busy";
-  stateEl.textContent = "Membuka login...";
-  metaEl.textContent = "Selesaikan otorisasi di jendela yang terbuka.";
-  const result = await send({ type: "toolsmith:connect" });
-  connectBtn.disabled = false;
-  if (!result.ok) {
-    dotEl.className = "dot error";
-    stateEl.textContent = "Gagal terhubung";
-    metaEl.textContent = result.error || "";
-    connectBtn.textContent = "Coba lagi";
-    return;
-  }
-  await refresh();
-});
 
-disconnectBtn.addEventListener("click", async () => {
-  await send({ type: "toolsmith:disconnect" });
-  await refresh();
-});
+  const probes = servers.map(async (server) => {
+    const row = document.createElement("li");
+    row.className = "srv-row";
+    const top = document.createElement("div");
+    top.className = "srv-top";
+    const title = document.createElement("span");
+    title.className = "srv-title";
+    title.textContent = server.label || hostOf(server.url);
+    const alias = document.createElement("code");
+    alias.className = "srv-alias";
+    alias.textContent = "@" + server.alias;
+    const info = document.createElement("div");
+    info.className = "srv-info";
+    info.textContent = "Memeriksa…";
+    top.append(title, alias);
+    row.append(top, info);
+    listEl.append(row);
+
+    const status = await send({ type: "toolsmith:status", serverId: server.id });
+    const connected = status.ok && status.state === "connected";
+    row.classList.add(connected ? "ok" : "bad");
+    info.textContent = connected ? `Terhubung · ${status.toolCount} tool` : "Belum terhubung";
+    return connected;
+  });
+  const connected = (await Promise.all(probes)).filter(Boolean).length;
+  stateEl.textContent = `${connected} dari ${servers.length} server terhubung`;
+  hintEl.textContent = connected ? "Sebut @nama-server di chat untuk memilih koneksi." : "Periksa URL atau autentikasi server di Pengaturan.";
+  hintEl.hidden = false;
+}
 
 document.getElementById("options").addEventListener("click", () => {
   chrome.runtime.openOptionsPage();
 });
 
-refresh();
+(async () => {
+  await migrateLegacy();
+  await render();
+})();

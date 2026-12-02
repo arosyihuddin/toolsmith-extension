@@ -2,14 +2,14 @@
 //
 // Injects a "Toolsmith" toggle button next to the chat composer.
 // Toggling it on starts a tools session:
-//   1. Fetch the live tool list from the Toolsmith MCP server
+//   1. Fetch the live tool lists from the configured MCP servers
 //      (via the background worker).
 //   2. Send a setup message (the "system prompt") teaching the
 //      model the tool-calling convention used by LLM function
 //      calling: a fenced ```tool_call block with
 //      {"name": ..., "arguments": {...}}.
 //   3. Watch model responses; when one contains a tool call, run
-//      it (with an approval card for tools that can change the
+//      it (with an approval dialog for tools that can change the
 //      system) and type the result back as the next user message,
 //      so the model continues with real data.
 //
@@ -27,6 +27,7 @@ const RESULT_CHAR_CAP = 6000;
 
 const state = {
   armed: false,
+  activating: false,
   busy: false,
   autoRounds: 0,
   lastProcessedText: "",
@@ -34,6 +35,10 @@ const state = {
   button: null,
   baselinePending: false,
   pendingArmAdoption: false,
+  arm: null,
+  armChat: null,
+  targets: new Set(),
+  cancelApproval: null,
 };
 
 // ----------------------------------------------------------------
@@ -366,11 +371,82 @@ const SITES = {
   },
 };
 
-const SITE = location.hostname.includes("meta.ai")
-  ? SITES.metaai
-  : location.hostname.includes("ptero.pro")
-    ? SITES.ptero
-    : SITES.gemini;
+const builtInSite = Object.hasOwn(BUILT_IN_CHAT_SITES, location.hostname)
+  ? BUILT_IN_CHAT_SITES[location.hostname]
+  : null;
+let SITE = builtInSite ? SITES[builtInSite] : null;
+let siteEnabled = true;
+
+function createCustomSite(config) {
+  const isDeepSeek = config.origin === DEEPSEEK_CHAT_SITE.origin;
+
+  function visibleElements(selector) {
+    if (!selector) return [];
+    return [...document.querySelectorAll(selector)].filter((element) =>
+      element.getClientRects().length && getComputedStyle(element).visibility === "visible",
+    );
+  }
+
+  function composerElement(selector, fallback, accepts) {
+    const configured = visibleElements(selector).find(accepts);
+    if (configured || !isDeepSeek || fallback === selector) return configured;
+    return visibleElements(fallback).find(accepts);
+  }
+
+  return {
+    id: config.id,
+    label: config.name,
+    settleMs: 1500,
+    userSelector: '[data-message-author-role="user"], [data-role="user"]',
+    navKey: () => location.href,
+    conversationKey: () => location.host + location.pathname + location.search + location.hash,
+    findEditor: () => composerElement(config.editor, DEEPSEEK_CHAT_SITE.editor, (element) =>
+      element.isContentEditable || element.matches('textarea:not([readonly]), input:is([type="text"], [type="search"], :not([type])):not([readonly])'),
+    ),
+    findSendButton: () => composerElement(config.send, DEEPSEEK_CHAT_SITE.send, (element) =>
+      element.matches('button, input[type="submit"], [role="button"]'),
+    ),
+    sendDisabled: (button) => isDeepSeek && button.classList.contains("ds-button--disabled"),
+    isGenerating: () => visibleElements(config.stop).some((element) =>
+      !element.matches(':disabled, [aria-disabled="true"]'),
+    ),
+    responseEls: () => visibleElements(config.response).filter((element) =>
+      !element.parentElement?.closest(config.response),
+    ),
+    mountToggle(createButton) {
+      if (!isDeepSeek && !config.toolbar) return false;
+      const editor = this.findEditor();
+      if (!editor) return false;
+      const send = this.findSendButton();
+      const configured = visibleElements(config.toolbar).filter((element) =>
+        !element.matches('button, input, textarea, a, [role="button"], [contenteditable]'),
+      );
+      let toolbar = configured.length === 1 ? configured[0] :
+        configured.find((element) => send && element.contains(send));
+      if (!toolbar && isDeepSeek && send) {
+        let editorBranch = editor;
+        let composer = editor.parentElement;
+        while (composer && composer !== document.body && !composer.contains(send)) {
+          editorBranch = composer;
+          composer = composer.parentElement;
+        }
+        if (composer && composer !== document.body) {
+          toolbar = [...composer.children].find((element) =>
+            element !== editorBranch && element !== send && element.contains(send),
+          );
+        }
+      }
+      if (!toolbar) return false;
+      const button = createButton();
+      if (isDeepSeek) button.classList.add("toolsmith-deepseek-toggle");
+      toolbar.prepend(button);
+      state.button = button;
+      return true;
+    },
+    fallbackHost: (editor) => editor.closest("form") ||
+      (editor.parentElement === document.body ? editor : editor.parentElement),
+  };
+}
 
 // ----------------------------------------------------------------
 // Shared DOM helpers (delegating to the active site adapter).
@@ -462,10 +538,11 @@ function setEditorText(text) {
 
 function sendCurrentEditor() {
   const button = findSendButton();
-  if (button && !button.disabled) {
+  if (button && !button.disabled && button.getAttribute("aria-disabled") !== "true" && !SITE.sendDisabled?.(button)) {
     button.click();
     return true;
   }
+  if (!builtInSite) return false;
   const editor = findEditor();
   if (editor) {
     editor.dispatchEvent(
@@ -479,12 +556,14 @@ function sendCurrentEditor() {
 }
 
 
-async function injectUserMessage(text) {
+async function injectUserMessage(text, chat = conversationKey()) {
   state.injecting = true;
   try {
     if (!setEditorText(text)) throw new Error("Composer not found");
     await sleep(250);
+    if (!siteEnabled || conversationKey() !== chat) return false;
     if (!sendCurrentEditor()) throw new Error("Send button not found");
+    return true;
   } finally {
     // Give the page time to register the outgoing message before
     // the response watcher treats anything as user input.
@@ -501,7 +580,7 @@ async function injectUserMessage(text) {
 
 const MODE_TAG = "[TOOLSMITH MODE]";
 const MODE_REMINDER =
-  "\n\n" + MODE_TAG + ' Mode Toolsmith AKTIF di sesi ini. Jika perlu memakai tool, balas HANYA dengan blok ```tool_call {"name": "...", "arguments": {...}} ``` (satu panggilan per balasan), lalu tunggu hasilnya. Jangan pernah menyatakan mode ini tidak aktif.';
+  "\n\n" + MODE_TAG + ' Jika perlu memakai tool, balas hanya dengan blok ```tool_call {"name": "...", "arguments": {...}} ``` dan tunggu hasilnya.';
 
 function appendToEditor(suffix) {
   const editor = findEditor();
@@ -532,13 +611,19 @@ function appendToEditor(suffix) {
   return true;
 }
 
-function maybeAppendReminder() {
-  if (!state.armed || state.injecting) return;
+function maybeAppendReminder(event) {
+  if (!state.armed || state.armChat !== conversationKey() || isGenerating()) return;
+  if (state.injecting && !event?.isTrusted) return;
   const editor = findEditor();
   if (!editor) return;
   const text = editorText(editor).trim();
-  if (!text || text.includes(MODE_TAG)) return;
-  appendToEditor(MODE_REMINDER);
+  if (!text) return;
+  state.lastProcessedText = lastModelResponseText();
+  state.baselinePending = false;
+  const reminderIndex = text.indexOf(MODE_TAG);
+  const userText = reminderIndex === -1 ? text : text.slice(0, reminderIndex);
+  state.targets = mentionedServers(userText, state.arm.servers || []);
+  if (reminderIndex === -1) appendToEditor(MODE_REMINDER + targetReminder());
 }
 
 
@@ -558,7 +643,7 @@ function watchOutgoingMessages() {
       const button = findSendButton();
       if (button && (event.target === button || button.contains(event.target))) {
         noteManualSend();
-        maybeAppendReminder();
+        maybeAppendReminder(event);
       }
     },
     true,
@@ -570,7 +655,7 @@ function watchOutgoingMessages() {
       const editor = findEditor();
       if (editor && (event.target === editor || editor.contains(event.target))) {
         noteManualSend();
-        maybeAppendReminder();
+        maybeAppendReminder(event);
       }
     },
     true,
@@ -579,6 +664,24 @@ function watchOutgoingMessages() {
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function mentionedServers(text, servers) {
+  const mentions = new Set(Array.from(
+    text.normalize("NFKD").replace(/\p{M}/gu, "")
+      .matchAll(/(?<![\p{L}\p{N}_.@+\-/])@([\p{L}\p{N}]+(?:-[\p{L}\p{N}]+)*)(?![\p{L}\p{N}_@-])/gu),
+    ([, alias]) => alias.toLowerCase(),
+  ));
+  if (!mentions.size && servers.length === 1) return new Set([servers[0].alias]);
+  return new Set(servers.filter((server) => mentions.has(server.alias)).map((server) => server.alias));
+}
+
+function targetReminder() {
+  if (!state.arm || state.arm.serverId) return "";
+  const aliases = [...state.targets].map((alias) => `@${alias}`);
+  if (aliases.length) return ` Server untuk pesan ini: ${aliases.join(", ")}. Gunakan nama tool lengkap @server/nama_tool dari daftar.`;
+  const available = state.arm.servers.map((server) => `@${server.alias}`).join(", ");
+  return ` Jika perlu tool, minta pengguna memilih server dengan mention. Pilihan: ${available}.`;
 }
 
 // ----------------------------------------------------------------
@@ -609,22 +712,24 @@ function summarizeSchema(schema) {
   return `{ ${parts.join(", ")} }`;
 }
 
-function buildSetupPrompt(tools) {
-  const lines = tools.map(
-    (t) =>
-      `- ${t.name}: ${(t.description || "").split("\n")[0].slice(0, 140)} | arguments ${summarizeSchema(t.inputSchema)}`,
-  );
+function buildSetupPrompt(catalog) {
+  const lines = catalog.flatMap(({ server, tools }) => [
+    `@${server.alias}${tools ? "" : " (belum terhubung)"}`,
+    ...(tools || []).map((tool) =>
+      `- @${server.alias}/${tool.name}: ${(tool.description || "").split("\n")[0].slice(0, 140)} | arguments ${summarizeSchema(tool.inputSchema)}`,
+    ),
+  ]);
   return [
     "[TOOLSMITH MODE]",
     "Kamu terhubung ke mesin pengguna melalui Toolsmith dan bisa memanggil tool untuk bekerja langsung di mesin tersebut. Mesinnya bisa berupa PC, laptop, server, atau perangkat lain yang menjalankan server Toolsmith.",
     "",
     "Cara kerjanya: blok JSON yang kamu tulis dibaca oleh program jembatan (ekstensi browser) di perangkat pengguna, diteruskan ke server Toolsmith sungguhan, dan hasil eksekusi aslinya ditempel kembali ke chat ini sebagai pesan pengguna berawalan [TOOL RESULT ...]. Kamu tidak mengeksekusi apa pun sendiri dan tidak sedang diminta berpura-pura memiliki tool bawaan platform ini - kamu hanya menulis blok permintaannya, seperti menulis perintah untuk dijalankan pihak lain.",
-    "Tool dalam daftar di bawah memang tidak terekspos sebagai tool bawaan chat ini; jalur blok teks inilah cara memanggilnya. Jika ragu, buktikan saja: panggil system_info dan hasil asli dari mesin pengguna akan kembali sebagai pesan berikutnya.",
+    "Pengguna memilih server untuk satu pesan dengan mention @nama-server. Ikuti daftar server yang ditambahkan ekstensi pada pesan pengguna. Jika pesan belum memilih server dan tugas butuh tool, minta pengguna menyebut alias server.",
     "",
     "ATURAN:",
     "- Untuk memanggil tool, balas HANYA dengan satu blok seperti ini, tanpa teks lain:",
     "```tool_call",
-    '{"name": "nama_tool", "arguments": {}}',
+    '{"name": "@nama-server/nama_tool", "arguments": {}}',
     "```",
     "- Satu panggilan per balasan. Setelah memanggil, kamu akan menerima pesan yang diawali [TOOL RESULT ...] berisi hasil ASLI dari mesin tersebut. Jangan pernah mengarang hasil tool.",
     "- Jika tidak butuh tool, jawab seperti biasa tanpa blok tersebut.",
@@ -774,7 +879,7 @@ function asToolCallIn(text) {
 // following "key": property, or the closing braces at the
 // very end of the text).
 function recoverToolCall(text) {
-  const nameMatch = text.match(/"name"\s*:\s*"([A-Za-z0-9_.-]+)"/);
+  const nameMatch = text.match(/"name"\s*:\s*"((?:@[\p{L}\p{N}-]+\/)?[A-Za-z0-9_.-]+)"/u);
   if (!nameMatch) return null;
   const argsKeyIdx = text.indexOf('"arguments"', nameMatch.index);
   if (argsKeyIdx < 0) return null;
@@ -963,40 +1068,90 @@ function extractToolCall(text, el) {
 
 function askApproval(call) {
   return new Promise((resolve) => {
-    const card = document.createElement("div");
-    card.className = "toolsmith-approval";
-    card.innerHTML = `
-      <div class="toolsmith-approval-title">Toolsmith: jalankan tool ini?</div>
-      <div class="toolsmith-approval-tool"></div>
-      <pre class="toolsmith-approval-args"></pre>
-      <div class="toolsmith-approval-actions">
-        <button class="toolsmith-deny">Tolak</button>
-        <button class="toolsmith-session">Setujui sesi ini</button>
-        <button class="toolsmith-approve">Jalankan</button>
+    const dialog = document.createElement("dialog");
+    dialog.className = "ts-dialog toolsmith-approval";
+    dialog.setAttribute("aria-labelledby", "toolsmith-approval-title");
+    dialog.innerHTML = `
+      <div class="ts-dialog-body">
+        <h1 class="ts-dialog-title" id="toolsmith-approval-title">Jalankan tool ini?</h1>
+        <code class="toolsmith-approval-tool"></code>
+        <div class="toolsmith-approval-label" id="toolsmith-approval-label">Argumen</div>
+        <pre class="toolsmith-approval-args" tabindex="0" aria-labelledby="toolsmith-approval-label"></pre>
+      </div>
+      <div class="ts-dialog-actions">
+        <button type="button" class="ts-dialog-button toolsmith-deny" autofocus>Tolak</button>
+        <button type="button" class="ts-dialog-button toolsmith-session">Izinkan di chat ini</button>
+        <button type="button" class="ts-dialog-button toolsmith-approve" data-action="primary">Jalankan sekali</button>
       </div>`;
-    card.querySelector(".toolsmith-approval-tool").textContent = call.name;
-    card.querySelector(".toolsmith-approval-args").textContent = JSON.stringify(
-      call.arguments, null, 2,
-    );
-    card.querySelector(".toolsmith-approve").addEventListener("click", () => {
-      card.remove();
-      resolve("once");
+    dialog.querySelector(".toolsmith-approval-tool").textContent = call.name;
+    dialog.querySelector(".toolsmith-approval-args").textContent = JSON.stringify(call.arguments, null, 2);
+
+    let decision = "deny";
+    for (const [selector, choice] of [
+      [".toolsmith-deny", "deny"],
+      [".toolsmith-session", "session"],
+      [".toolsmith-approve", "once"],
+    ]) {
+      dialog.querySelector(selector).addEventListener("click", (event) => {
+        if (!event.isTrusted || !dialog.matches(":modal")) return;
+        decision = choice;
+        dialog.close();
+      });
+    }
+    dialog.addEventListener("close", (event) => {
+      if (!event.isTrusted) return;
+      state.cancelApproval = null;
+      dialog.remove();
+      resolve(decision);
     });
-    card.querySelector(".toolsmith-session").addEventListener("click", () => {
-      card.remove();
-      resolve("session");
-    });
-    card.querySelector(".toolsmith-deny").addEventListener("click", () => {
-      card.remove();
-      resolve("deny");
-    });
-    document.body.appendChild(card);
+    document.body.append(dialog);
+    dialog.showModal();
+    state.cancelApproval = () => dialog.close();
   });
 }
 
+function showActivationError(message) {
+  const dialog = document.createElement("dialog");
+  dialog.className = "ts-dialog";
+  dialog.setAttribute("aria-labelledby", "toolsmith-error-title");
+  dialog.setAttribute("aria-describedby", "toolsmith-error-message");
+  dialog.innerHTML = `
+    <div class="ts-dialog-body">
+      <h1 class="ts-dialog-title" id="toolsmith-error-title">Toolsmith gagal dinyalakan</h1>
+      <p class="ts-dialog-message" id="toolsmith-error-message"></p>
+    </div>
+    <form class="ts-dialog-actions" method="dialog">
+      <button class="ts-dialog-button" data-action="primary" autofocus>Tutup</button>
+    </form>`;
+  dialog.querySelector(".ts-dialog-message").textContent = message;
+  dialog.addEventListener("close", () => dialog.remove(), { once: true });
+  document.body.append(dialog);
+  dialog.showModal();
+}
+
 async function executeToolCall(call) {
+  const arm = state.arm;
+  const targets = state.targets;
+  const chat = conversationKey();
+  const separator = call.name.indexOf("/");
+  const alias = call.name.slice(1, separator);
+  const server = arm?.servers?.find((server) => server.alias === alias);
+  const legacyServerId = arm?.serverId;
+  const qualified = call.name.startsWith("@") && separator > 1;
+  if (!legacyServerId && (!qualified || !server || !targets.has(alias))) {
+    return {
+      text: "Pakai tool berawalan @nama-server/ dari server yang disebut pengguna. Jika belum ada pilihan, minta pengguna menyebut server.",
+      isError: true,
+    };
+  }
+  const serverId = legacyServerId || server.id;
+  const name = legacyServerId ? call.name : call.name.slice(separator + 1);
+  const approvalKey = `${serverId}:${name}`;
+  const stillActive = () => siteEnabled && state.armed && state.arm === arm && state.targets === targets &&
+    state.armChat === chat && conversationKey() === chat;
   const perms = await loadPermissions();
-  const permission = effectivePermission(perms, call.name);
+  if (!stillActive()) return null;
+  const permission = effectivePermission(perms, serverId, name, Boolean(legacyServerId));
   if (permission === "deny") {
     return {
       text: `Tool ${call.name} ditolak oleh pengaturan izin ekstensi.`,
@@ -1004,24 +1159,30 @@ async function executeToolCall(call) {
     };
   }
   if (permission === "ask") {
-    const record = await readArmRecord();
-    const sessionApproved =
-      record && (record.approvedTools || []).includes(call.name);
+    const record = await readRecordFor(chat);
+    if (!stillActive()) return null;
+    const approved = (!builtInSite && record?.siteId !== SITE.id ? null : record?.approvedTools) || [];
+    const sessionApproved = approved.includes(approvalKey) ||
+      (legacyServerId && approved.includes(name));
     if (!sessionApproved) {
       const decision = await askApproval(call);
+      if (!stillActive()) return null;
       if (decision === "deny") {
         return { text: "Ditolak oleh pengguna.", isError: true };
       }
       if (decision === "session") {
-        await rememberToolApproval(call.name);
+        await rememberToolApproval(chat, approvalKey);
       }
     }
   }
+  if (!stillActive()) return null;
   const response = await bgMessage({
-    type: "toolsmith:callTool",
-    name: call.name,
+    type: "toolsmith:callTool", serverId,
+    serverUrl: server?.url,
+    name,
     arguments: call.arguments,
   });
+  if (!stillActive()) return null;
   if (!response.ok) {
     return { text: `Error dari ekstensi: ${response.error}`, isError: true };
   }
@@ -1067,10 +1228,11 @@ async function handleModelResponse(text, el) {
     } else {
       setButton("busy", `Toolsmith: ${call.name}...`);
       const result = await executeToolCall(call);
+      if (!result) return;
       header = `[TOOL RESULT ${call.name}${result.isError ? " - error" : ""}]`;
       body = result.text;
     }
-    await injectUserMessage(`${header}\n${body}\n\nLanjutkan. ${MODE_TAG} masih aktif: jika perlu tool lagi, balas hanya dengan blok tool_call berikutnya; jika tugas selesai, jawab normal.`);
+    await injectUserMessage(`${header}\n${body}\n\nLanjutkan. ${MODE_TAG} masih aktif: jika perlu tool lagi, balas hanya dengan blok tool_call berikutnya; jika tugas selesai, jawab normal.${targetReminder()}`);
   } finally {
     state.busy = false;
     if (state.armed) setButton("on", "Toolsmith: On");
@@ -1082,7 +1244,7 @@ async function handleModelResponse(text, el) {
 
 function watchResponses() {
   setInterval(async () => {
-    if (!state.armed || state.busy || state.injecting) return;
+    if (!state.armed || state.armChat !== conversationKey() || state.busy || state.injecting) return;
     if (isGenerating()) return;
     const text = lastModelResponseText();
     if (!text || text === state.lastProcessedText) return;
@@ -1096,10 +1258,13 @@ function watchResponses() {
       return;
     }
     // Give streaming a beat to fully settle.
+    const arm = state.arm;
+    const targets = state.targets;
+    const chat = conversationKey();
     await sleep(SITE.settleMs);
-    if (isGenerating()) return;
+    if (!state.armed || state.busy || state.arm !== arm || state.targets !== targets || conversationKey() !== chat || isGenerating()) return;
     const settled = lastModelResponseText();
-    if (settled !== text) return;
+    if (settled !== text || settled === state.lastProcessedText) return;
     state.lastProcessedText = settled;
     await handleModelResponse(settled, lastModelResponseEl());
   }, 900);
@@ -1128,7 +1293,7 @@ function watchUserMessages() {
 // its side, so reloading the page must restore the armed state for
 // THIS conversation without sending the setup prompt again. The
 // flag lives in chrome.storage.local keyed by conversation path
-// and records the server the conversation was armed against.
+// and stores the server aliases shown in that conversation.
 
 const ARM_STORE_KEY = "armedChats";
 
@@ -1181,10 +1346,6 @@ async function readRecordFor(key) {
   return (data[ARM_STORE_KEY] || {})[key] || null;
 }
 
-async function readArmRecord() {
-  return readRecordFor(conversationKey());
-}
-
 async function writeRecordFor(key, record) {
   const data = await chrome.storage.local.get(ARM_STORE_KEY);
   const all = data[ARM_STORE_KEY] || {};
@@ -1229,24 +1390,34 @@ async function loadPermissions() {
   return stored.toolPermissions || DEFAULT_PERMISSIONS;
 }
 
-function effectivePermission(perms, name) {
-  if (perms.tools && perms.tools[name]) return perms.tools[name];
+function effectivePermission(perms, serverId, name, legacy = false) {
+  // Permissions are per server (key "serverId:toolName") so two
+  // servers offering same-named tools never share a permission.
+  const tools = perms.tools || {};
+  const key = `${serverId}:${name}`;
+  if (Object.hasOwn(tools, key)) return tools[key];
+  const previous = Object.hasOwn(tools, name) ? tools[name] : null;
+  if (previous && (legacy || previous === "deny")) return previous;
   return READ_ONLY_TOOLS.has(name) ? "auto" : "ask";
 }
 
-async function rememberToolApproval(name) {
-  const record = await readArmRecord();
-  if (!record) return;
+async function rememberToolApproval(chat, approvalKey) {
+  const record = await readRecordFor(chat);
+  if (!record || (!builtInSite && record.siteId !== SITE.id)) return;
   const approved = new Set(record.approvedTools || []);
-  approved.add(name);
-  await writeArmRecord({ ...record, approvedTools: [...approved] });
+  approved.add(approvalKey);
+  await writeRecordFor(chat, { ...record, approvedTools: [...approved] });
 }
 
 async function restoreArmedState() {
-  const record = await readArmRecord();
-  if (!record) return;
-  const status = await bgMessage({ type: "toolsmith:status" });
-  if (!status.ok || !status.serverUrl || status.serverUrl !== record.serverUrl) return;
+  const chat = conversationKey();
+  const record = await readRecordFor(chat);
+  if (!siteEnabled || conversationKey() !== chat || state.armed || state.activating) return;
+  if (!record?.servers?.length && !record?.serverId) return;
+  if (!builtInSite && record.siteId !== SITE.id) return;
+  state.arm = record;
+  state.armChat = chat;
+  state.targets = new Set();
   state.armed = true;
   state.autoRounds = 0;
   // Responses already on screen predate the restore; the watcher
@@ -1258,7 +1429,7 @@ async function restoreArmedState() {
 // Deleting the record elsewhere (e.g. from the popup list) disarms
 // this chat live, without waiting for a reload.
 chrome.storage.onChanged.addListener((changes, area) => {
-  if (area !== "local") return;
+  if (area !== "local" || !SITE) return;
   if (!changes[ARM_STORE_KEY]) return;
   // On the new-chat path there is no record of ours to lose; a
   // store change must not kill a just-armed, not-yet-adopted
@@ -1267,6 +1438,10 @@ chrome.storage.onChanged.addListener((changes, area) => {
   const mine = (changes[ARM_STORE_KEY].newValue || {})[conversationKey()];
   if (!mine && state.armed) {
     state.armed = false;
+    state.arm = null;
+    state.armChat = null;
+    state.cancelApproval?.();
+    state.targets = new Set();
     setButton("off", "Toolsmith: Off");
   }
 });
@@ -1276,11 +1451,11 @@ chrome.storage.onChanged.addListener((changes, area) => {
 // title after the first exchange) apart from a switch to a
 // different conversation (where the first message differs).
 function conversationFingerprint() {
-  const firstUser = document.querySelector(SITE.userSelector);
-  const text = firstUser
-    ? firstUser.innerText || ""
-    : lastModelResponseText();
-  return text.trim().slice(0, 80);
+  for (const message of document.querySelectorAll(SITE.userSelector)) {
+    const text = (message.innerText || "").trim();
+    if (text && !text.startsWith(MODE_TAG) && !text.startsWith("[TOOL RESULT")) return text.slice(0, 80);
+  }
+  return "";
 }
 
 function watchNavigation() {
@@ -1297,26 +1472,30 @@ function watchNavigation() {
       state.armed &&
       state.pendingArmAdoption &&
       isConversationKey(newKey);
-    const oldRecord =
-      state.armed && !adoptPending ? await readRecordFor(lastKey) : null;
+    const oldRecord = SITE.id === "ptero" && state.armed && !adoptPending
+      ? await readRecordFor(lastKey) : null;
     const sameConversation = Boolean(
       oldRecord && fingerprint && fingerprint === lastFingerprint,
     );
+    if (adoptPending && state.arm) {
+      state.pendingArmAdoption = false;
+      state.armChat = newKey;
+      lastKey = newKey;
+      lastFingerprint = fingerprint;
+      await writeRecordFor(newKey, state.arm);
+      return;
+    }
     state.armed = false;
+    state.arm = null;
+    state.armChat = null;
+    state.cancelApproval?.();
+    state.targets = new Set();
     state.autoRounds = 0;
     state.lastProcessedText = "";
     state.baselinePending = false;
     state.pendingArmAdoption = false;
     setButton("off", "Toolsmith: Off");
-    if (adoptPending) {
-      const status = await bgMessage({ type: "toolsmith:status" });
-      if (status.ok && status.serverUrl) {
-        await writeArmRecord({
-          serverUrl: status.serverUrl,
-          armedAt: Date.now(),
-        });
-      }
-    } else if (sameConversation && isConversationKey(newKey)) {
+    if (sameConversation && isConversationKey(newKey)) {
       // The conversation's identity changed in place: carry the
       // arm record (and its session approvals) to the new key.
       const existing = await readRecordFor(newKey);
@@ -1339,41 +1518,69 @@ function watchNavigation() {
 function setButton(mode, label) {
   if (!state.button) return;
   state.button.dataset.mode = mode;
+  state.button.toggleAttribute("data-error", label === "Toolsmith: gagal");
+  state.button.setAttribute("aria-pressed", String(state.armed));
   state.button.textContent = label;
 }
 
 async function toggleToolsmith() {
+  if (!siteEnabled || state.activating) return;
   if (state.armed) {
     state.armed = false;
+    state.arm = null;
+    state.armChat = null;
+    state.cancelApproval?.();
+    state.targets = new Set();
     setButton("off", "Toolsmith: Off");
     await writeArmRecord(null);
     return;
   }
-  setButton("arming", "Toolsmith: menghubungkan...");
-  const listed = await bgMessage({ type: "toolsmith:listTools" });
-  if (!listed.ok) {
-    setButton("off", "Toolsmith: gagal");
-    alert(`Toolsmith: tidak bisa terhubung ke server MCP.\n${listed.error}\n\nPeriksa URL dan token di opsi ekstensi.`);
-    return;
-  }
+  state.activating = true;
+  const chat = conversationKey();
+  setButton("arming", "Toolsmith: memuat server...");
   try {
+    const response = await bgMessage({ type: "toolsmith:servers" });
+    if (!response.ok) throw new Error(response.error);
+    const servers = addServerAliases(response.servers);
+    if (!servers.length) throw new Error("Tambahkan server MCP di Pengaturan.");
     const perms = await loadPermissions();
-    const offered = listed.tools.filter(
-      (tool) => effectivePermission(perms, tool.name) !== "deny",
-    );
-    await injectUserMessage(`${MODE_TAG}\n\n${buildSetupPrompt(offered)}`);
+    const catalog = await Promise.all(servers.map(async (server) => {
+      const listed = await bgMessage({ type: "toolsmith:listTools", serverId: server.id });
+      const tools = listed.ok
+        ? listed.tools.filter((tool) => effectivePermission(perms, server.id, tool.name) !== "deny")
+        : null;
+      return { server, tools, error: listed.error };
+    }));
+    if (conversationKey() !== chat) {
+      setButton("off", "Toolsmith: Off");
+      return;
+    }
+    if (catalog.every(({ tools }) => !tools)) {
+      throw new Error(catalog.map(({ server, error }) => `@${server.alias}: ${error}`).join("\n"));
+    }
+    const sent = await injectUserMessage(buildSetupPrompt(catalog), chat);
+    if (!sent) {
+      setButton("off", "Toolsmith: Off");
+      return;
+    }
+    state.arm = { servers, armedAt: Date.now() };
+    if (!builtInSite) Object.assign(state.arm, { siteId: SITE.id, chatUrl: location.href });
+    state.armChat = conversationKey();
+    state.targets = new Set();
+    state.armed = true;
+    state.autoRounds = 0;
+    state.baselinePending = false;
+    state.lastProcessedText = lastModelResponseText();
+    setButton("on", "Toolsmith: On");
+    await writeArmRecord(state.arm);
   } catch (err) {
+    state.armed = false;
+    state.arm = null;
+    state.armChat = null;
     setButton("off", "Toolsmith: gagal");
-    alert(`Toolsmith: tidak menemukan kotak pesan ${SITE.label}.\n${err.message}`);
-    return;
-  }
-  state.armed = true;
-  state.autoRounds = 0;
-  state.lastProcessedText = "";
-  setButton("on", "Toolsmith: On");
-  const status = await bgMessage({ type: "toolsmith:status" });
-  if (status.ok && status.serverUrl) {
-    await writeArmRecord({ serverUrl: status.serverUrl, armedAt: Date.now() });
+    showActivationError(err.message);
+  } finally {
+    state.activating = false;
   }
 }
 
@@ -1382,16 +1589,19 @@ function createToggleButton() {
   button.className = "toolsmith-toggle toolsmith-site-" + SITE.id;
   button.type = "button";
   button.dataset.mode = state.armed ? "on" : "off";
+  button.setAttribute("aria-pressed", String(state.armed));
   button.textContent = state.armed ? "Toolsmith: On" : "Toolsmith: Off";
   button.addEventListener("click", toggleToolsmith);
   return button;
 }
 
 function mountButton() {
+  if (!siteEnabled) return;
   if (state.button && document.contains(state.button)) return;
   if (SITE.mountToggle(createToggleButton)) return;
   const editor = findEditor();
   if (!editor) return;
+  if (!builtInSite && !findSendButton()) return;
   // Fallback: a small bar above the composer wrapper.
   const host = SITE.fallbackHost(editor);
   if (!host || !host.parentElement) return;
@@ -1404,7 +1614,26 @@ function mountButton() {
 }
 
 
-function boot() {
+async function boot() {
+  if (!SITE) {
+    const { customChatSites } = await chrome.storage.local.get({ customChatSites: [] });
+    const savedSite = customChatSites.find(({ origin }) => origin === location.origin);
+    if (!savedSite) return;
+    const config = updateChatSitePreset(savedSite);
+    SITE = createCustomSite(config);
+    chrome.storage.onChanged.addListener((changes, area) => {
+      if (area !== "local" || !changes.customChatSites) return;
+      const updated = changes.customChatSites.newValue?.find(({ id }) => id === config.id);
+      const next = updated && updateChatSitePreset(updated);
+      if (next && CHAT_SITE_FIELDS.every((field) => (next[field] || "") === (config[field] || ""))) return;
+      siteEnabled = false;
+      state.armed = false;
+      state.arm = null;
+      state.cancelApproval?.();
+      const button = state.button;
+      (button?.closest(".toolsmith-bar") || button)?.remove();
+    });
+  }
   mountButton();
   setInterval(mountButton, 2000); // The page re-renders; re-mount if lost.
   watchResponses();

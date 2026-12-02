@@ -1,186 +1,104 @@
-/* Toolsmith extension - injected UI on the Gemini page.
-   Styled after the Toolsmith Console design system: monochrome
-   surfaces, fine borders, semantic colors only for status. */
-
 .toolsmith-bar {
   display: flex;
   justify-content: flex-end;
-  padding: 4px 8px 0 8px;
+  padding: 4px 8px 0;
 }
 
 .toolsmith-toggle {
-  font: 500 12px/1.4 system-ui, sans-serif;
-  padding: 5px 12px;
-  border-radius: 999px;
-  border: 1px solid #d4d4d4;
-  background: #ffffff;
-  color: #0a0a0a;
-  cursor: pointer;
+  box-sizing: border-box;
   display: inline-flex;
   align-items: center;
   gap: 7px;
+  min-height: 32px;
+  padding: 4px 10px;
+  border: 1px solid var(--ts-control);
+  border-radius: 8px;
+  background: var(--ts-surface);
+  color: var(--ts-ink);
+  font: 650 .75rem/1.4 var(--ts-font);
+  cursor: pointer;
 }
-
 .toolsmith-toggle::before {
   content: "";
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: #a3a3a3;
+  width: 6px;
+  height: 6px;
   flex: none;
+  border-radius: 50%;
+  background: var(--ts-muted);
 }
-
-.toolsmith-toggle[data-mode="on"]::before { background: #2d9d6b; }
+.toolsmith-toggle:hover { background: var(--ts-inset); }
+.toolsmith-toggle[data-mode="on"] {
+  background: var(--ts-selected);
+  color: var(--ts-accent);
+}
+.toolsmith-toggle[data-mode="on"]::before { background: var(--ts-good); }
 .toolsmith-toggle[data-mode="arming"]::before,
-.toolsmith-toggle[data-mode="busy"]::before { background: #c58b0c; }
-.toolsmith-toggle[data-mode="limit"]::before { background: #d93f3f; }
-
-@media (prefers-color-scheme: dark) {
-  .toolsmith-toggle {
-    border-color: #404040;
-    background: #171717;
-    color: #fafafa;
-  }
-  .toolsmith-toggle[data-mode="on"]::before { background: #4cb782; }
-  .toolsmith-toggle[data-mode="arming"]::before,
-  .toolsmith-toggle[data-mode="busy"]::before { background: #f2c94c; }
-  .toolsmith-toggle[data-mode="limit"]::before { background: #eb5757; }
-}
-
-/* Inline placement, next to Gemini's "+" button inside the
-   input menu container. */
+.toolsmith-toggle[data-mode="busy"]::before { background: var(--ts-warn); }
+.toolsmith-toggle[data-mode="limit"]::before,
+.toolsmith-toggle[data-mode="off"][data-error]::before { background: var(--ts-danger); }
 .toolsmith-toggle-inline {
-  margin-left: 6px;
-  height: 32px;
-  padding: 0 12px;
+  margin-inline-start: 6px;
   flex: none;
   white-space: nowrap;
 }
-
-/* Approval card for tools that can change the machine. */
-.toolsmith-approval {
-  position: fixed;
-  right: 16px;
-  bottom: 16px;
-  z-index: 2147483647;
-  width: 340px;
-  max-width: calc(100vw - 32px);
-  background: #ffffff;
-  color: #0a0a0a;
-  border: 1px solid #e5e5e5;
-  border-radius: 10px;
-  padding: 14px;
-  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.18);
-  font: 13px/1.45 system-ui, sans-serif;
+.toolsmith-toggle:focus-visible {
+  outline: 2px solid var(--ts-accent);
+  outline-offset: 2px;
 }
 
-@media (prefers-color-scheme: dark) {
-  .toolsmith-approval {
-    background: #171717;
-    color: #fafafa;
-    border-color: #262626;
-    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.5);
-  }
+.toolsmith-approval .toolsmith-approval-tool {
+  display: block;
+  margin-block: .875rem 1.25rem;
+  color: var(--ts-accent);
+  font: 650 .875rem/1.45 var(--ts-code);
+  overflow-wrap: anywhere;
 }
-
-.toolsmith-approval-title {
-  font-weight: 600;
-  margin-bottom: 4px;
+.toolsmith-approval .toolsmith-approval-label {
+  color: var(--ts-muted);
+  font-weight: 650;
 }
-
-.toolsmith-approval-tool {
-  font-family: ui-monospace, monospace;
-  color: #5e6ad2;
-  margin-bottom: 6px;
-}
-
-@media (prefers-color-scheme: dark) {
-  .toolsmith-approval-tool { color: #7c86e8; }
-}
-
-.toolsmith-approval-args {
-  background: rgba(128, 128, 128, 0.1);
-  border-radius: 8px;
-  padding: 8px;
-  max-height: 160px;
+.toolsmith-approval .toolsmith-approval-args {
+  max-block-size: min(12rem, 32dvh);
   overflow: auto;
+  overscroll-behavior: contain;
+  margin: .375rem 0 0;
+  padding: .75rem .875rem;
+  border: 1px solid var(--ts-line);
+  border-radius: .5rem;
+  background: var(--ts-inset);
+  color: var(--ts-ink);
+  font: .8125rem/1.55 var(--ts-code);
   white-space: pre-wrap;
-  word-break: break-word;
-  margin: 0 0 10px 0;
-  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.toolsmith-approval .toolsmith-deny {
+  margin-inline-end: auto;
+  color: var(--ts-danger);
 }
 
-.toolsmith-approval-actions {
-  display: flex;
-  justify-content: flex-end;
-  gap: 8px;
+.toolsmith-site-metaai { min-height: 36px; }
+.toolsmith-deepseek-toggle {
+  align-self: center;
+  flex: none;
+  margin-inline-end: 6px;
 }
-
-.toolsmith-approval-actions button {
-  font: 500 13px system-ui, sans-serif;
-  padding: 6px 14px;
-  border-radius: 8px;
-  border: 1px solid #d4d4d4;
-  background: transparent;
-  color: inherit;
-  cursor: pointer;
-}
-
-@media (prefers-color-scheme: dark) {
-  .toolsmith-approval-actions button { border-color: #404040; }
-}
-
-.toolsmith-approval-actions .toolsmith-approve {
-  background: #5e6ad2;
-  border-color: #5e6ad2;
-  color: #ffffff;
-}
-
-.toolsmith-approval-actions .toolsmith-approve:hover {
-  background: #4f5bc4;
-}
-
-/* Meta AI placement: match Meta's own composer pills (the mode
-   pill beside it) - page font, larger text, soft translucent
-   surface with a fine border, in both color schemes. */
-.toolsmith-site-metaai {
-  font-family: inherit;
-  font-size: 14px;
-  font-weight: 500;
-  height: 36px;
-  padding: 0 14px;
-  background: rgba(0, 0, 0, 0.05);
-  border-color: rgba(0, 0, 0, 0.08);
-  color: #1c1e21;
-}
-
-.toolsmith-site-metaai:hover {
-  background: rgba(0, 0, 0, 0.08);
-}
-
-@media (prefers-color-scheme: dark) {
-  .toolsmith-site-metaai {
-    background: rgba(255, 255, 255, 0.08);
-    border-color: rgba(255, 255, 255, 0.12);
-    color: #f0f2f5;
-  }
-  .toolsmith-site-metaai:hover {
-    background: rgba(255, 255, 255, 0.13);
-  }
-}
-
-/* Ptero: the toggle is docked absolutely inside the (relative)
-   input area, just left of the voice-mode button. Measured
-   cluster offsets from the area's right edge: send 10-48,
-   mic 53-89, voice 105-141 - so the toggle starts at 145.
-   Bottom 12 centers its 32px height on the 36px buttons,
-   which sit 10px off the bottom. Width must beat any host
-   button sizing, hence the !important. */
 .toolsmith-ptero-docked {
   position: absolute;
   right: 145px;
   bottom: 12px;
   z-index: 3;
-  margin-left: 0;
+  margin-inline-start: 0;
   width: auto !important;
+}
+@media (max-width: 30rem) {
+  .toolsmith-ptero-docked {
+    max-inline-size: max(7rem, calc(100% - 154px));
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+}
+@media (max-width: 25rem) {
+  .toolsmith-approval .ts-dialog-actions { display: grid; grid-template-columns: auto minmax(0, 1fr); }
+  .toolsmith-approval .toolsmith-deny { margin-inline-end: 0; }
+  .toolsmith-approval .toolsmith-approve { grid-column: 1 / -1; }
 }

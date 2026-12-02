@@ -1,183 +1,188 @@
 <!doctype html>
 <html lang="id">
 <head>
-<meta charset="utf-8">
-<title>Toolsmith - Pengaturan</title>
-<style>
-  :root {
-    --canvas: #FAFAFA; --surface: #FFFFFF; --raised: #FFFFFF;
-    --hover: #F5F5F5; --line: #E5E5E5; --line-strong: #D4D4D4;
-    --fg: #0A0A0A; --muted: #404040; --subtle: #737373; --faint: #A3A3A3;
-    --accent: #5E6AD2; --accent-hover: #4F5BC4; --accent-fg: #FFFFFF;
-    --success: #2D9D6B; --warning: #C58B0C; --danger: #D93F3F;
-  }
-  @media (prefers-color-scheme: dark) {
-    :root {
-      --canvas: #0A0A0A; --surface: #0A0A0A; --raised: #171717;
-      --hover: #262626; --line: #262626; --line-strong: #404040;
-      --fg: #FAFAFA; --muted: #D4D4D4; --subtle: #A3A3A3; --faint: #737373;
-      --accent: #7C86E8; --accent-hover: #5E6AD2; --accent-fg: #FFFFFF;
-      --success: #4CB782; --warning: #F2C94C; --danger: #EB5757;
-    }
-  }
-
-  * { box-sizing: border-box; }
-  body {
-    font: 14px/1.5 system-ui, sans-serif; max-width: 600px;
-    margin: 0 auto; padding: 24px 16px 40px;
-    background: var(--canvas); color: var(--fg);
-  }
-  header { display: flex; align-items: center; gap: 10px; margin-bottom: 20px; }
-  header img { width: 32px; height: 32px; border-radius: 8px; }
-  header h1 { font-size: 17px; margin: 0; }
-  section {
-    background: var(--raised); border: 1px solid var(--line);
-    border-radius: 10px; padding: 16px; margin-bottom: 14px;
-  }
-  section h2 { font-size: 13px; margin: 0 0 10px 0; text-transform: uppercase;
-               letter-spacing: 0.04em; color: var(--muted); }
-  section h3 { font-size: 13px; margin: 16px 0 4px 0; color: var(--muted); }
-  label.field { display: block; font-weight: 600; font-size: 13px; margin-top: 10px; }
-  input[type="url"], input[type="password"] {
-    width: 100%; padding: 8px 10px; margin-top: 5px; font: inherit;
-    background: var(--surface); color: var(--fg);
-    border: 1px solid var(--line-strong); border-radius: 8px;
-  }
-  .method {
-    display: flex; gap: 9px; align-items: flex-start; padding: 10px;
-    border: 1px solid var(--line); border-radius: 8px; margin-top: 8px;
-    cursor: pointer; font-weight: 600; font-size: 13px;
-  }
-  .method:hover { background: var(--hover); }
-  .method input { margin-top: 2px; accent-color: var(--accent); }
-  .method .hint { display: block; font-weight: 400; color: var(--subtle); }
-  .row { display: flex; gap: 8px; margin-top: 14px; align-items: center; }
-  button {
-    font: 500 13px system-ui, sans-serif; padding: 7px 14px; border-radius: 8px;
-    cursor: pointer; border: 1px solid transparent;
-  }
-  button.primary { background: var(--accent); color: var(--accent-fg); }
-  button.primary:hover { background: var(--accent-hover); }
-  button.ghost { background: transparent; border-color: var(--line-strong); color: var(--fg); }
-  button.ghost:hover { background: var(--hover); }
-  button:disabled { opacity: 0.55; cursor: default; }
-  .status-row { display: flex; align-items: center; gap: 8px; font-weight: 600; }
-  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--success); flex: none; }
-  .meta { color: var(--subtle); font-size: 13px; margin-top: 4px; }
-  .mono { font-family: ui-monospace, monospace; word-break: break-all; }
-  .tool {
-    padding: 8px 2px;
-    border-top: 1px solid var(--line);
-  }
-  .tgroup {
-    margin: 16px 0 2px; font-size: 11px; font-weight: 600;
-    letter-spacing: .08em; text-transform: uppercase; color: var(--subtle);
-  }
-  .tool .tname { font-family: ui-monospace, monospace; font-size: 13px; }
-  .tool .tdesc { color: var(--subtle); font-size: 12px; }
-  #result { color: var(--subtle); font-size: 13px; white-space: pre-wrap; margin-top: 6px; }
-  .armed-list { list-style: none; margin: 0; padding: 0; }
-  .armed-item { display: flex; align-items: center; gap: 6px; padding: 6px 0; border-top: 1px solid var(--line); }
-  .armed-item:first-child { border-top: none; }
-  .armed-main { flex: 1; min-width: 0; }
-  .armed-title { font-family: ui-monospace, monospace; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .armed-sub { color: var(--subtle); font-size: 11px; }
-  .icon-btn { padding: 2px 8px; font-size: 13px; background: transparent; border: 1px solid var(--line); border-radius: 6px; color: var(--muted); flex: none; cursor: pointer; }
-  .icon-btn:hover { background: var(--hover); }
-  .tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--line); margin-bottom: 14px; }
-  .tab { background: transparent; border: none; border-bottom: 2px solid transparent; padding: 8px 12px; font: 500 13px system-ui, sans-serif; color: var(--subtle); cursor: pointer; margin-bottom: -1px; }
-  .tab:hover { color: var(--fg); }
-  .tab.active { color: var(--fg); border-bottom-color: var(--accent); }
-  .badge { background: var(--accent); color: #fff; border-radius: 999px; font-size: 11px; padding: 0 6px; margin-left: 4px; }
-  .seg { display: inline-flex; border: 1px solid var(--line-strong); border-radius: 8px; overflow: hidden; }
-  .seg button { font: 500 12px system-ui, sans-serif; padding: 5px 10px; background: transparent; border: none; color: var(--subtle); cursor: pointer; }
-  .seg button + button { border-left: 1px solid var(--line); }
-  .seg button.active { background: var(--accent); color: #fff; }
-  .seg.small button { padding: 3px 8px; font-size: 11px; }
-  .tool { display: flex; align-items: center; gap: 8px; }
-  .tool .tmain { flex: 1; min-width: 0; }
-  .armed-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; margin-top: 4px; }
-  .armed-tools-label { font-size: 11px; color: var(--subtle); }
-  .tool-chip { display: inline-flex; align-items: center; gap: 2px; font: 500 11px ui-monospace, monospace; border: 1px solid var(--line-strong); border-radius: 999px; padding: 0 2px 0 8px; }
-  .tool-chip button { background: none; border: none; color: var(--subtle); cursor: pointer; font-size: 13px; line-height: 1; padding: 2px 4px; }
-  .armed-reset { background: none; border: none; color: var(--accent); cursor: pointer; font-size: 11px; padding: 2px 4px; }
-</style>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Pengaturan Toolsmith</title>
+  <link rel="stylesheet" href="theme.css">
+  <link rel="stylesheet" href="ui.css">
 </head>
-<body>
-<header>
-  <img src="logo.svg" alt="">
-  <h1>Toolsmith - Pengaturan</h1>
-</header>
+<body class="toolsmith-ui">
+  <header class="settings-header">
+    <div class="settings-header-inner">
+      <div class="brand"><img src="logo.svg" width="32" height="32" alt=""> Toolsmith</div>
+      <span class="settings-label">Pengaturan</span>
+    </div>
+  </header>
 
-<nav class="tabs">
-  <button class="tab active" id="tabBtnConnection" type="button">Koneksi</button>
-  <button class="tab" id="tabBtnChats" type="button">Chat Aktif<span class="badge" id="armedCount" hidden></span></button>
-</nav>
-<div id="tabConnection">
+  <div class="settings-shell">
+    <nav class="tabs" aria-label="Pengaturan">
+      <button class="tab active" id="tabBtnTools" aria-controls="tabTools" aria-current="page" type="button">Server</button>
+      <button class="tab" id="tabBtnPerms" aria-controls="tabPerms" type="button">Izin tool</button>
+      <button class="tab" id="tabBtnSites" aria-controls="tabSites" type="button">Situs chat</button>
+      <button class="tab" id="tabBtnChats" aria-controls="tabChats" type="button">Chat aktif<span class="tab-count" id="armedCount" hidden></span></button>
+    </nav>
 
+    <main class="settings-main">
+      <section id="tabTools" aria-labelledby="serversTitle">
+        <div class="page-heading">
+          <div>
+            <h1 id="serversTitle">Server MCP</h1>
+            <p class="meta">Sebut <code>@nama-server</code> di chat untuk memilih koneksi.</p>
+          </div>
+          <button class="primary" id="addServer" type="button">Tambah server</button>
+        </div>
 
-<section id="setupCard">
-  <h2>Koneksi</h2>
-  <label class="field">URL MCP Server
-    <input id="serverUrl" type="url" placeholder="https://example.com/mcp">
-  </label>
+        <form id="serverForm" class="panel form-panel" method="post" aria-labelledby="formTitle" hidden>
+          <h2 id="formTitle">Tambah server</h2>
+          <div class="form-fields">
+            <label class="field">URL server
+              <input id="serverUrl" name="serverUrl" type="url" placeholder="https://example.com/mcp" required>
+            </label>
+            <label class="field"><span>Nama server <small>(opsional)</small></span>
+              <input id="serverLabel" name="serverLabel" type="text" placeholder="PC Rumah">
+            </label>
+          </div>
 
-  <label class="method">
-    <input type="radio" name="authMethod" value="oauth">
-    <span>OAuth
-      <span class="hint">Login lewat halaman resmi server. Tanpa menempel token; token akses diperbarui otomatis.</span>
-    </span>
-  </label>
-  <label class="method">
-    <input type="radio" name="authMethod" value="bearer">
-    <span>Bearer token
-      <span class="hint">Tempel token API server secara manual.</span>
-    </span>
-  </label>
+          <fieldset class="method-fieldset">
+            <legend>Autentikasi</legend>
+            <div class="methods">
+              <label class="method">
+                <input type="radio" name="authMethod" value="oauth" checked>
+                <span>OAuth <span class="hint">Masuk melalui halaman server.</span></span>
+              </label>
+              <label class="method">
+                <input type="radio" name="authMethod" value="bearer">
+                <span>Bearer token <span class="hint">Gunakan token API server.</span></span>
+              </label>
+            </div>
+          </fieldset>
 
-  <div id="bearerBox" hidden>
-    <label class="field">Token (Bearer)
-      <input id="token" type="password" autocomplete="off">
-    </label>
+          <div id="bearerBox" hidden>
+            <label class="field">Token API
+              <input id="token" name="token" type="password">
+            </label>
+          </div>
+
+          <div class="form-actions">
+            <button class="primary" id="saveServer" type="submit">Simpan server</button>
+            <button id="cancelEdit" type="button">Batal</button>
+          </div>
+          <p id="formState" class="meta" role="status"></p>
+        </form>
+
+        <div class="panel">
+          <ul class="item-list" id="serverList" aria-label="Daftar server" hidden></ul>
+          <div class="empty" id="serverEmpty" hidden>
+            <h2>Belum ada server</h2>
+            <p class="meta">Tambahkan alamat endpoint MCP untuk menghubungkan Toolsmith.</p>
+          </div>
+        </div>
+      </section>
+
+      <section id="tabPerms" aria-labelledby="permissionsTitle" hidden>
+        <div class="page-heading">
+          <div>
+            <h1 id="permissionsTitle">Izin tool</h1>
+            <p class="meta">Atur apakah setiap tool berjalan otomatis, meminta konfirmasi, atau ditolak.</p>
+          </div>
+        </div>
+        <div id="toolServer"></div>
+        <div id="toolList" aria-live="polite"></div>
+      </section>
+
+      <section id="tabSites" aria-labelledby="sitesTitle" hidden>
+        <div class="page-heading">
+          <div>
+            <h1 id="sitesTitle">Situs chat</h1>
+            <p class="meta">Gemini, Meta AI, dan Ptero sudah tersedia.</p>
+          </div>
+          <div class="site-actions">
+            <button class="secondary" id="addDeepSeek" type="button">Tambah DeepSeek</button>
+            <button class="primary" id="addChatSite" type="button">Tambah situs</button>
+          </div>
+        </div>
+        <form id="chatSiteForm" class="panel form-panel" method="post" aria-labelledby="chatSiteFormTitle" hidden>
+          <h2 id="chatSiteFormTitle">Tambah situs</h2>
+          <div class="form-fields">
+            <label class="field">URL situs
+              <input name="origin" type="url" placeholder="https://chat.example.com" required>
+            </label>
+            <label class="field"><span>Nama situs <small>(opsional)</small></span>
+              <input name="siteName" type="text" placeholder="Nama chat">
+            </label>
+          </div>
+          <details class="site-selectors">
+            <summary>Selector CSS</summary>
+            <p class="meta">Pakai Inspect di halaman chat untuk menemukan selector kotak pesan, tombol kirim, dan balasan asisten.</p>
+            <div class="form-fields">
+              <label class="field">Kotak pesan
+                <input name="editor" type="text" placeholder="#chat-input" spellcheck="false" required>
+              </label>
+              <label class="field">Tombol kirim
+                <input name="send" type="text" placeholder="button[data-send]" spellcheck="false" required>
+              </label>
+              <label class="field">Balasan asisten
+                <input name="response" type="text" placeholder="[data-role='assistant']" spellcheck="false" required>
+              </label>
+              <label class="field"><span>Tombol berhenti <small>(opsional)</small></span>
+                <input name="stop" type="text" placeholder="button[data-stop]" spellcheck="false">
+              </label>
+              <div class="field">
+                <label for="chatSiteToolbar">Posisi tombol Toolsmith <small>(opsional)</small></label>
+                <input id="chatSiteToolbar" name="toolbar" type="text" placeholder="Otomatis" spellcheck="false" aria-describedby="chatSiteToolbarHint">
+                <small id="chatSiteToolbarHint">Isi selector wadah tombol. Jika kosong, Toolsmith memilih posisi di sekitar kotak pesan.</small>
+              </div>
+            </div>
+            <button id="resetDeepSeekSelectors" type="button" hidden>Pakai preset DeepSeek</button>
+          </details>
+          <div class="form-actions">
+            <button class="primary" type="submit">Simpan situs</button>
+            <button id="cancelChatSite" type="button">Batal</button>
+          </div>
+        </form>
+        <p id="chatSiteFeedback" class="meta site-feedback" role="status"></p>
+        <div class="panel">
+          <ul id="chatSiteList" class="item-list" aria-label="Situs tambahan" hidden></ul>
+          <div id="chatSiteEmpty" class="empty" hidden>
+            <h2>Belum ada situs tambahan</h2>
+            <p class="meta">Tambahkan DeepSeek atau situs chat lain.</p>
+          </div>
+        </div>
+      </section>
+
+      <section id="tabChats" aria-labelledby="chatsTitle" hidden>
+        <div class="page-heading">
+          <div>
+            <h1 id="chatsTitle">Chat aktif</h1>
+            <p class="meta">Buka chat atau matikan Toolsmith untuk chat tersebut.</p>
+          </div>
+        </div>
+        <div class="panel">
+          <ul class="item-list" id="armedList" aria-label="Daftar chat aktif" hidden></ul>
+          <div class="empty" id="armedEmpty" hidden>
+            <h2>Belum ada chat aktif</h2>
+            <p class="meta">Nyalakan Toolsmith dari kotak pesan di chat yang didukung.</p>
+          </div>
+        </div>
+      </section>
+    </main>
   </div>
 
-  <div class="row">
-    <button class="primary" id="save">Simpan</button>
-    <button class="primary" id="connect" hidden>Connect dengan OAuth</button>
-    <span id="saveState" class="meta"></span>
-  </div>
-</section>
+  <dialog class="ts-dialog" id="removeDialog" aria-labelledby="removeTitle" aria-describedby="removeMessage">
+    <div class="ts-dialog-body">
+      <h1 class="ts-dialog-title" id="removeTitle"></h1>
+      <p class="ts-dialog-message" id="removeMessage"></p>
+    </div>
+    <form class="ts-dialog-actions" method="dialog">
+      <button class="ts-dialog-button" value="cancel" autofocus>Batal</button>
+      <button class="ts-dialog-button" data-action="danger" value="remove">Hapus</button>
+    </form>
+  </dialog>
 
-<section id="connectedCard" hidden>
-  <h2>Terhubung</h2>
-  <div class="status-row"><span class="dot"></span><span id="connState">Terhubung</span></div>
-  <div class="meta mono" id="connUrl"></div>
-  <div class="meta" id="connMeta"></div>
-
-  <h3>Tools dari server ini</h3>
-  <div class="meta">Dikelompokkan menurut cara persetujuannya.</div>
-  <div id="toolList"></div>
-
-  <div class="row">
-    <button class="ghost" id="edit">Ubah koneksi</button>
-    <button class="ghost" id="disconnect">Putuskan</button>
-  </div>
-</section>
-
-
-
-</div>
-<div id="tabChats" hidden>
-<section id="armedCard">
-  <h2>Chat dengan Toolsmith aktif</h2>
-  <ul class="armed-list" id="armedList"></ul>
-  <div class="meta" id="armedEmpty">Belum ada chat yang dinyalakan.</div>
-</section>
-
-</div>
-
-<div id="result"></div>
-
-<script src="options.js"></script>
+  <script src="server-aliases.js"></script>
+  <script src="chat-sites.js"></script>
+  <script src="chat-sites-options.js"></script>
+  <script src="options.js"></script>
 </body>
 </html>

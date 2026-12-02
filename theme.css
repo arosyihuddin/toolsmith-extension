@@ -1,0 +1,130 @@
+:where(.toolsmith-ui, .toolsmith-toggle, .ts-dialog) {
+  color-scheme: light dark;
+  --ts-canvas: #f5f2eb;
+  --ts-surface: #fffdf8;
+  --ts-inset: #eee9df;
+  --ts-line: #ded7cb;
+  --ts-control: #8a7d6e;
+  --ts-ink: #29231d;
+  --ts-muted: #685d50;
+  --ts-accent: #8a3b13;
+  --ts-accent-hover: #702e0d;
+  --ts-on-accent: #fff8f0;
+  --ts-selected: #f4e2d4;
+  --ts-good: #2b6343;
+  --ts-good-bg: #e3eee3;
+  --ts-warn: #795211;
+  --ts-danger: #a23530;
+  --ts-danger-bg: #f7e4df;
+  --ts-danger-solid: #a23530;
+  --ts-danger-hover: #852924;
+  --ts-font: system-ui, sans-serif;
+  --ts-code: ui-monospace, "SFMono-Regular", Consolas, monospace;
+}
+
+@media (prefers-color-scheme: dark) {
+  :where(.toolsmith-ui, .toolsmith-toggle, .ts-dialog) {
+    --ts-canvas: #181714;
+    --ts-surface: #23211c;
+    --ts-inset: #2d2a24;
+    --ts-line: #3b362d;
+    --ts-control: #8d8171;
+    --ts-ink: #f5eee2;
+    --ts-muted: #bdb1a0;
+    --ts-accent: #f9a66e;
+    --ts-accent-hover: #ffc096;
+    --ts-on-accent: #2d190d;
+    --ts-selected: #3c2b22;
+    --ts-good: #a7d5ad;
+    --ts-good-bg: #263729;
+    --ts-warn: #f2cb87;
+    --ts-danger: #ffaaa0;
+    --ts-danger-bg: #432a27;
+    --ts-danger-solid: #a23530;
+    --ts-danger-hover: #852924;
+  }
+}
+
+dialog.ts-dialog, .ts-dialog * { box-sizing: border-box; }
+dialog.ts-dialog {
+  position: fixed;
+  inset: 0;
+  margin: auto;
+  inline-size: min(32rem, calc(100% - 2rem));
+  max-block-size: calc(100dvh - 2rem);
+  padding: 0;
+  overflow: auto;
+  border: 0;
+  border-radius: 1rem;
+  background: var(--ts-surface);
+  color: var(--ts-ink);
+  box-shadow: 0 20px 56px rgb(16 12 8 / .25);
+  font: .875rem/1.55 var(--ts-font);
+  text-align: start;
+}
+
+dialog.ts-dialog:modal { overscroll-behavior: contain; }
+dialog.ts-dialog::backdrop {
+  background: rgb(20 16 12 / .62);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+.ts-dialog .ts-dialog-body { padding: clamp(1rem, 4vw, 1.75rem); }
+.ts-dialog .ts-dialog-title {
+  margin: 0;
+  color: var(--ts-ink);
+  font: 720 1.375rem/1.2 var(--ts-font);
+  letter-spacing: -.025em;
+}
+.ts-dialog .ts-dialog-message {
+  margin: .65rem 0 0;
+  color: var(--ts-muted);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.ts-dialog .ts-dialog-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: .5rem;
+  margin: 0;
+  padding: .875rem clamp(1rem, 4vw, 1.75rem);
+  border-top: 1px solid var(--ts-line);
+  background: var(--ts-canvas);
+}
+.ts-dialog .ts-dialog-button {
+  min-block-size: 2.75rem;
+  padding: .5rem .875rem;
+  border: 1px solid var(--ts-control);
+  border-radius: .5rem;
+  background: var(--ts-surface);
+  color: var(--ts-ink);
+  font: 650 .8125rem/1.3 var(--ts-font);
+  cursor: pointer;
+}
+.ts-dialog .ts-dialog-button:hover { background: var(--ts-inset); }
+.ts-dialog .ts-dialog-button[data-action="primary"] {
+  border-color: transparent;
+  background: var(--ts-accent);
+  color: var(--ts-on-accent);
+}
+.ts-dialog .ts-dialog-button[data-action="primary"]:hover { background: var(--ts-accent-hover); }
+.ts-dialog .ts-dialog-button[data-action="danger"] {
+  border-color: transparent;
+  background: var(--ts-danger-solid);
+  color: #fff8f5;
+}
+.ts-dialog .ts-dialog-button[data-action="danger"]:hover { background: var(--ts-danger-hover); }
+.ts-dialog :where(button, pre):focus-visible {
+  outline: 2px solid var(--ts-accent);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  dialog.ts-dialog[open] { animation: ts-dialog-enter .18s cubic-bezier(.2, .8, .2, 1) both; }
+  @keyframes ts-dialog-enter {
+    from { opacity: 0; transform: translateY(.5rem); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+}

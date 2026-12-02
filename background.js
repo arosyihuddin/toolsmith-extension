@@ -1,64 +1,42 @@
 // Toolsmith extension - background service worker.
 //
-// A minimal MCP (Streamable HTTP) client plus the connection
-// mechanism. Two ways to authenticate to a Toolsmith server:
-//
-//   1. OAuth 2.0 (primary): the server implements the MCP OAuth
-//      profile - discovery at /.well-known/oauth-authorization-
-//      server, dynamic client registration at /oauth/register,
-//      authorization code + PKCE (S256) at /oauth/authorize and
-//      /oauth/token, refresh tokens, revocation at /oauth/revoke.
-//      The Connect button runs this flow via
-//      chrome.identity.launchWebAuthFlow; tokens live in
-//      chrome.storage.local and are refreshed silently.
-//   2. A manually pasted bearer token (fallback, set in options).
-//
-// All network calls happen here, from the extension context, so
-// the chat page never sees credentials and CORS does not apply.
+// Multi-server MCP client: every configured server keeps its own
+// MCP session and credentials (OAuth
+// tokens or a manually pasted bearer token, stored on the server
+// record itself in chrome.storage.local under "servers").
 
-const DEFAULT_SETTINGS = {
-  serverUrl: "",
-  authMethod: "",
-  token: "",
-};
+const rpcIdCounter = { n: 0 };
+const sessions = new Map();
 
-let session = { id: null, initialized: false, serverInfo: null };
-let rpcId = 0;
-let discoveryCache = null;
+// ----------------------------------------------------------------
+// Server storage
 
-async function getSettings() {
-  const stored = await chrome.storage.local.get(DEFAULT_SETTINGS);
-  return { ...DEFAULT_SETTINGS, ...stored };
+async function getServers() {
+  const { servers } = await chrome.storage.local.get({ servers: [] });
+  return servers;
 }
 
-async function getOAuth() {
-  const { oauth } = await chrome.storage.local.get({ oauth: null });
-  return oauth;
+async function setServers(list) {
+  await chrome.storage.local.set({ servers: list });
 }
 
-async function setOAuth(oauth) {
-  await chrome.storage.local.set({ oauth });
-  resetSession();
+async function getServer(id) {
+  const servers = await getServers();
+  return servers.find((s) => s.id === id) || null;
 }
 
-function resetSession() {
-  session = { id: null, initialized: false, serverInfo: null };
+async function updateServer(id, fn) {
+  const servers = await getServers();
+  const index = servers.findIndex((s) => s.id === id);
+  if (index < 0) return null;
+  fn(servers[index]);
+  await setServers(servers);
+  return servers[index];
 }
 
-chrome.storage.onChanged.addListener((changes, area) => {
-  if (area === "local" && changes.serverUrl) {
-    resetSession();
-    discoveryCache = null;
-  }
-});
-
-// ---------------------------------------------------------------
-// OAuth
-
-function base64Url(bytes) {
-  let binary = "";
-  for (const byte of bytes) binary += String.fromCharCode(byte);
-  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+function genId() {
+  const bytes = crypto.getRandomValues(new Uint8Array(8));
+  return "srv_" + [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
 function randomString(length) {
@@ -66,6 +44,12 @@ function randomString(length) {
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~";
   const bytes = crypto.getRandomValues(new Uint8Array(length));
   return Array.from(bytes, (b) => alphabet[b % alphabet.length]).join("");
+}
+
+function base64Url(bytes) {
+  let binary = "";
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
 async function sha256Base64Url(text) {
@@ -76,85 +60,130 @@ async function sha256Base64Url(text) {
   return base64Url(new Uint8Array(digest));
 }
 
-async function discover() {
-  if (discoveryCache) return discoveryCache;
-  const { serverUrl } = await getSettings();
-  if (!serverUrl) throw new Error("URL server belum diatur. Isi alamat server Toolsmith di Pengaturan ekstensi.");
-  const origin = new URL(serverUrl).origin;
-  const response = await fetch(
-    `${origin}/.well-known/oauth-authorization-server`,
-  );
-  if (!response.ok) {
-    throw new Error(
-      `Server tidak menyediakan OAuth (discovery HTTP ${response.status}). ` +
-        "Gunakan token manual di Pengaturan.",
-    );
+function originOf(url) {
+  try {
+    return new URL(url).origin;
+  } catch {
+    return null;
   }
-  discoveryCache = await response.json();
-  return discoveryCache;
 }
 
-
-async function oauthForCurrentServer() {
-  const oauth = await getOAuth();
-  if (!oauth) return null;
-  const { serverUrl } = await getSettings();
-  if (!serverUrl) return null;
-  return oauth.serverOrigin === new URL(serverUrl).origin ? oauth : null;
+// One-time migration from the pre-multi-server single-serverUrl
+// settings into a servers[] entry.
+async function migrateLegacy() {
+  const stored = await chrome.storage.local.get({
+    servers: [],
+    serverUrl: "",
+    authMethod: "",
+    token: "",
+    oauth: null,
+  });
+  if (stored.servers.length || !stored.serverUrl) return;
+  await setServers([
+    {
+      id: genId(),
+      url: stored.serverUrl,
+      label: "",
+      authMethod: stored.authMethod === "bearer" ? "bearer" : "oauth",
+      token: stored.token || "",
+      oauth: stored.oauth || null,
+    },
+  ]);
+  await chrome.storage.local.remove(["serverUrl", "authMethod", "token", "oauth"]);
 }
 
-async function registerClient(discovery, redirectUri) {
-  const origin = new URL(discovery.issuer).origin;
-  const existing = await getOAuth();
-  if (
-    existing &&
-    existing.clientId &&
-    existing.redirectUri === redirectUri &&
-    existing.serverOrigin === origin
-  ) {
-    return existing.clientId;
+// ----------------------------------------------------------------
+// Credentials
+
+async function bearerFor(server) {
+  if (!server) return "";
+  if (server.authMethod === "bearer") return server.token || "";
+  const oauth = server.oauth;
+  if (!oauth || !oauth.accessToken) return "";
+  // Refresh silently when the access token is (nearly) expired.
+  if (oauth.refreshToken && oauth.expiresAt && Date.now() > oauth.expiresAt - 60_000) {
+    try {
+      await refreshServerToken(server);
+    } catch {
+      // Refresh failure surfaces as an auth error on the call.
+    }
   }
-  const response = await fetch(discovery.registration_endpoint, {
+  return (server.oauth && server.oauth.accessToken) || "";
+}
+
+async function refreshServerToken(server) {
+  const discovery = await discoverServer(server);
+  const response = await fetch(discovery.token_endpoint, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      client_name: "Toolsmith Extension",
-      redirect_uris: [redirectUri],
-      grant_types: ["authorization_code", "refresh_token"],
-      response_types: ["code"],
-      token_endpoint_auth_method: "none",
-      scope: "mcp:tools",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      grant_type: "refresh_token",
+      refresh_token: server.oauth.refreshToken,
+      client_id: server.oauth.clientId || "",
     }),
   });
-  if (!response.ok) {
-    throw new Error(`Registrasi klien OAuth gagal (HTTP ${response.status})`);
-  }
+  if (!response.ok) throw new Error("Refresh token ditolak server.");
   const data = await response.json();
-  await setOAuth({ clientId: data.client_id, redirectUri, serverOrigin: origin });
-  return data.client_id;
-}
-
-async function storeTokenResponse(data, base) {
-  await setOAuth({
-    ...base,
-    accessToken: data.access_token,
-    refreshToken: data.refresh_token || base.refreshToken || null,
-    expiresAt: data.expires_in
-      ? Date.now() + data.expires_in * 1000
-      : Date.now() + 3600 * 1000,
+  await updateServer(server.id, (s) => {
+    s.oauth = {
+      ...(s.oauth || {}),
+      accessToken: data.access_token,
+      expiresAt: data.expires_in ? Date.now() + data.expires_in * 1000 : 0,
+    };
+    if (data.refresh_token) s.oauth.refreshToken = data.refresh_token;
   });
 }
 
-async function connectOAuth() {
-  const { serverUrl } = await getSettings();
-  if (!serverUrl) throw new Error("URL server belum diatur. Isi alamat server Toolsmith di Pengaturan ekstensi.");
-  const discovery = await discover();
-  const redirectUri = chrome.identity.getRedirectURL("oauth");
-  const clientId = await registerClient(discovery, redirectUri);
+// OAuth discovery + dynamic client registration for one server.
+async function discoverServer(server) {
+  const origin = originOf(server.url);
+  const response = await fetch(`${origin}/.well-known/oauth-authorization-server`);
+  if (!response.ok) {
+    throw new Error(
+      `Server tidak menyediakan OAuth (discovery HTTP ${response.status}). Gunakan token manual di Pengaturan.`,
+    );
+  }
+  return response.json();
+}
 
+async function connectOAuth(serverId) {
+  const server = await getServer(serverId);
+  if (!server) throw new Error("Server tidak ditemukan.");
+  const discovery = await discoverServer(server);
+
+  const redirectUri = chrome.identity.getRedirectURL("oauth");
   const verifier = randomString(64);
   const challenge = await sha256Base64Url(verifier);
   const state = randomString(24);
+
+  // Reuse the dynamically registered client across reconnects,
+  // but only when its redirect URI still matches: the extension
+  // id can change across loads, which silently invalidates an
+  // old registration on exact-match servers.
+  let clientId = server.oauth && server.oauth.clientId;
+  if (clientId && server.oauth.redirectUri !== redirectUri) {
+    clientId = null;
+  }
+  if (!clientId) {
+    const reg = await fetch(discovery.registration_endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        client_name: "Toolsmith Extension",
+        redirect_uris: [redirectUri],
+        grant_types: ["authorization_code", "refresh_token"],
+        response_types: ["code"],
+        token_endpoint_auth_method: "none",
+        scope: "mcp:tools",
+      }),
+    });
+    if (!reg.ok) throw new Error(`Registrasi klien OAuth gagal (HTTP ${reg.status})`);
+    const data = await reg.json();
+    clientId = data.client_id;
+    await updateServer(serverId, (s) => {
+      s.oauth = { ...(s.oauth || {}), clientId, redirectUri };
+    });
+  }
 
   const authorizeUrl = new URL(discovery.authorization_endpoint);
   authorizeUrl.searchParams.set("response_type", "code");
@@ -164,7 +193,7 @@ async function connectOAuth() {
   authorizeUrl.searchParams.set("state", state);
   authorizeUrl.searchParams.set("code_challenge", challenge);
   authorizeUrl.searchParams.set("code_challenge_method", "S256");
-  authorizeUrl.searchParams.set("resource", serverUrl);
+  authorizeUrl.searchParams.set("resource", server.url);
 
   const redirect = await chrome.identity.launchWebAuthFlow({
     url: authorizeUrl.toString(),
@@ -180,7 +209,7 @@ async function connectOAuth() {
   const code = callback.searchParams.get("code");
   if (!code) throw new Error("Server tidak mengembalikan kode otorisasi.");
 
-  const response = await fetch(discovery.token_endpoint, {
+  const tokenRes = await fetch(discovery.token_endpoint, {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
     body: new URLSearchParams({
@@ -189,155 +218,119 @@ async function connectOAuth() {
       redirect_uri: redirectUri,
       client_id: clientId,
       code_verifier: verifier,
-      resource: serverUrl,
+      resource: server.url,
     }),
   });
-  if (!response.ok) {
-    throw new Error(`Pertukaran token gagal (HTTP ${response.status})`);
-  }
-  const current = (await getOAuth()) || {};
-  await storeTokenResponse(await response.json(), {
-    ...current,
-    clientId,
-    redirectUri,
+  if (!tokenRes.ok) throw new Error(`Pertukaran token gagal (HTTP ${tokenRes.status})`);
+  const tokens = await tokenRes.json();
+  await updateServer(serverId, (s) => {
+    s.oauth = {
+      ...(s.oauth || {}),
+      accessToken: tokens.access_token,
+      refreshToken: tokens.refresh_token || (s.oauth && s.oauth.refreshToken) || null,
+      expiresAt: tokens.expires_in ? Date.now() + tokens.expires_in * 1000 : 0,
+    };
   });
+  sessions.delete(serverId);
   return { mode: "oauth" };
 }
 
-async function refreshOAuth(oauth) {
-  const discovery = await discover();
-  const { serverUrl } = await getSettings();
-  const response = await fetch(discovery.token_endpoint, {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: new URLSearchParams({
-      grant_type: "refresh_token",
-      refresh_token: oauth.refreshToken,
-      client_id: oauth.clientId,
-      resource: serverUrl,
-    }),
-  });
-  if (!response.ok) throw new Error("Refresh token ditolak server.");
-  await storeTokenResponse(await response.json(), oauth);
-  return (await getOAuth()).accessToken;
-}
-
-
-async function resolveMode() {
-  const { authMethod } = await getSettings();
-  if (authMethod === "oauth" || authMethod === "bearer") return authMethod;
-  const oauth = await oauthForCurrentServer();
-  if (oauth && oauth.accessToken) return "oauth";
-  const { token } = await getSettings();
-  return token ? "bearer" : null;
-}
-
-// The bearer token for MCP calls, per the auth method the user
-// picked in options: OAuth access token (refreshed silently when
-// expired) or the manually pasted token.
-async function currentBearer() {
-  const mode = await resolveMode();
-  if (mode === "oauth") {
-    const oauth = await oauthForCurrentServer();
-    if (!oauth || !oauth.accessToken) return "";
-    if (oauth.expiresAt && Date.now() < oauth.expiresAt - 60_000) {
-      return oauth.accessToken;
-    }
-    if (oauth.refreshToken) {
-      try {
-        return await refreshOAuth(oauth);
-      } catch {
-        // Caller sees an auth failure; the user reconnects.
-      }
-    }
-    return oauth.accessToken;
-  }
-  if (mode === "bearer") {
-    const { token } = await getSettings();
-    return token || "";
-  }
-  return "";
-}
-async function disconnect() {
-  const mode = await resolveMode();
-  if (mode === "oauth") {
-    const oauth = await oauthForCurrentServer();
-    if (oauth && (oauth.accessToken || oauth.refreshToken)) {
-      try {
-        const discovery = await discover();
+async function disconnectServer(serverId) {
+  const server = await getServer(serverId);
+  if (!server) return;
+  // Best-effort revocation of the OAuth tokens.
+  if (server.oauth && (server.oauth.accessToken || server.oauth.refreshToken)) {
+    try {
+      const discovery = await discoverServer(server);
+      if (discovery.revocation_endpoint) {
         await fetch(discovery.revocation_endpoint, {
           method: "POST",
           headers: { "Content-Type": "application/x-www-form-urlencoded" },
           body: new URLSearchParams({
-            token: oauth.refreshToken || oauth.accessToken,
-            client_id: oauth.clientId || "",
+            token: server.oauth.refreshToken || server.oauth.accessToken,
+            client_id: server.oauth.clientId || "",
           }),
         });
-      } catch {
-        // Revocation is best-effort; local cleanup still proceeds.
       }
+    } catch {
+      // Revocation is best-effort; local cleanup proceeds regardless.
     }
-    const current = (await getOAuth()) || {};
-    await setOAuth(
-      current.clientId
-        ? { clientId: current.clientId, redirectUri: current.redirectUri }
-        : null,
-    );
-  } else if (mode === "bearer") {
-    await chrome.storage.local.set({ token: "" });
   }
-  resetSession();
+  await updateServer(serverId, (s) => {
+    s.oauth = null;
+  });
+  sessions.delete(server.id);
 }
 
-// ---------------------------------------------------------------
-// MCP client
-
-async function parseRpcResponse(response, requestId) {
-  const contentType = response.headers.get("content-type") || "";
-  if (contentType.includes("text/event-stream")) {
-    const text = await response.text();
-    let found = null;
-    for (const line of text.split(/\r?\n/)) {
-      if (!line.startsWith("data:")) continue;
-      try {
-        const msg = JSON.parse(line.slice(5).trim());
-        if (msg.id === requestId) found = msg;
-      } catch {
-        // Keep scanning; SSE streams can carry notifications too.
-      }
-    }
-    return found;
+async function ensureSession(server) {
+  const current = sessions.get(server.id);
+  if (current?.url === server.url && current.authMethod === server.authMethod &&
+      current.token === server.token && current.clientId === server.oauth?.clientId) {
+    return current.ready;
   }
-  return response.json();
+  const session = { url: server.url, authMethod: server.authMethod, token: server.token, clientId: server.oauth?.clientId };
+  session.ready = (async () => {
+    await rpc(server, session, "initialize", {
+      protocolVersion: "2025-03-26",
+      capabilities: {},
+      clientInfo: { name: "toolsmith-extension", version: "0.4.0" },
+    });
+    await rpc(server, session, "notifications/initialized", {}, { notification: true });
+    return session;
+  })();
+  sessions.set(server.id, session);
+  try {
+    return await session.ready;
+  } catch (error) {
+    if (sessions.get(server.id) === session) sessions.delete(server.id);
+    throw error;
+  }
 }
 
-async function rpc(method, params, { notification = false } = {}) {
-  const { serverUrl } = await getSettings();
-  if (!serverUrl) throw new Error("URL server belum diatur. Isi alamat server Toolsmith di Pengaturan ekstensi.");
-  const id = notification ? undefined : ++rpcId;
-  const body = { jsonrpc: "2.0", method, params };
-  if (!notification) body.id = id;
-
+async function rpc(server, session, method, params, opts = {}) {
   const headers = {
     "Content-Type": "application/json",
     Accept: "application/json, text/event-stream",
   };
-  const bearer = await currentBearer();
+  const bearer = await bearerFor(server);
   if (bearer) headers.Authorization = `Bearer ${bearer}`;
   if (session.id) headers["Mcp-Session-Id"] = session.id;
 
-  const response = await fetch(serverUrl, {
+  const body = { jsonrpc: "2.0", method };
+  if (!opts.notification) {
+    body.params = params;
+    body.id = ++rpcIdCounter.n;
+  }
+
+  const response = await fetch(server.url, {
     method: "POST",
     headers,
     body: JSON.stringify(body),
   });
-
-  const newSession = response.headers.get("Mcp-Session-Id");
-  if (newSession) session.id = newSession;
-
-  if (notification) return null;
   if (!response.ok) throw new Error(`MCP HTTP ${response.status}`);
-  const message = await parseRpcResponse(response, id);
+
+  const sid = response.headers.get("Mcp-Session-Id");
+  if (sid) session.id = sid;
+
+  // Notifications have no id: any result means success.
+  if (opts.notification) return null;
+
+  const contentType = response.headers.get("content-type") || "";
+  let message;
+  if (contentType.includes("text/event-stream")) {
+    const text = await response.text();
+    for (const line of text.split(/\r?\n/)) {
+      if (!line.startsWith("data:")) continue;
+      try {
+        const msg = JSON.parse(line.slice(5).trim());
+        if (msg.id === body.id) message = msg;
+      } catch {
+        // Keep scanning; SSE streams carry notifications too.
+      }
+    }
+  } else {
+    message = await response.json();
+  }
   if (!message) throw new Error("Empty MCP response");
   if (message.error) {
     throw new Error(`MCP error ${message.error.code}: ${message.error.message}`);
@@ -345,35 +338,10 @@ async function rpc(method, params, { notification = false } = {}) {
   return message.result;
 }
 
-async function ensureInitialized() {
-  if (session.initialized) return session.serverInfo;
-  const result = await rpc("initialize", {
-    protocolVersion: "2025-03-26",
-    capabilities: {},
-    clientInfo: { name: "toolsmith-extension", version: "0.2.0" },
-  });
-  session.serverInfo = result;
-  session.initialized = true;
-  try {
-    await rpc("notifications/initialized", {}, { notification: true });
-  } catch {
-    // Some servers do not accept the notification; harmless.
-  }
-  return result;
-}
-
-async function withSession(fn) {
-  await ensureInitialized();
-  try {
-    return await fn();
-  } catch (err) {
-    if (/session|400|401/i.test(String(err && err.message))) {
-      resetSession();
-      await ensureInitialized();
-      return fn();
-    }
-    throw err;
-  }
+// Initialize + list tools for one server (used by options/popup).
+async function listToolsFor(server) {
+  const result = await withSession(server, (session) => rpc(server, session, "tools/list", {}));
+  return result.tools || [];
 }
 
 function toolResultToText(result) {
@@ -386,56 +354,77 @@ function toolResultToText(result) {
   return parts.join("\n");
 }
 
-// ---------------------------------------------------------------
+// ----------------------------------------------------------------
 // Message router
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   (async () => {
     try {
-      if (message.type === "toolsmith:connect") {
-        const result = await connectOAuth();
-        const tools = await withSession(() => rpc("tools/list", {}));
+      if (message.type === "toolsmith:servers") {
+        // Plain list for the pickers: id, url and label only.
+        const servers = await getServers();
         sendResponse({
           ok: true,
-          mode: result.mode,
-          serverInfo: session.serverInfo,
-          toolCount: (tools.tools || []).length,
+          servers: servers.map((s) => ({ id: s.id, url: s.url, label: s.label || "" })),
         });
-      } else if (message.type === "toolsmith:disconnect") {
-        await disconnect();
+      } else if (message.type === "toolsmith:saveServer") {
+        const { server } = message;
+        const servers = await getServers();
+        const clean = {
+          id: server.id || genId(),
+          url: (server.url || "").trim(),
+          label: server.label || "",
+          authMethod: server.authMethod === "bearer" ? "bearer" : "oauth",
+          token: server.token || "",
+          oauth: null,
+        };
+        const index = servers.findIndex((s) => s.id === clean.id);
+        if (index >= 0) {
+          // Keep existing OAuth registration when the URL is unchanged.
+          const sameUrl = servers[index].url === clean.url;
+          clean.oauth = sameUrl ? servers[index].oauth || null : null;
+          servers[index] = clean;
+        } else {
+          servers.push(clean);
+        }
+        await setServers(servers);
+        sendResponse({ ok: true, id: clean.id });
+      } else if (message.type === "toolsmith:removeServer") {
+        const servers = await getServers();
+        await setServers(servers.filter((s) => s.id !== message.id));
         sendResponse({ ok: true });
       } else if (message.type === "toolsmith:status") {
-        const { serverUrl } = await getSettings();
-        const mode = await resolveMode();
-        if (!mode) {
-          sendResponse({ ok: true, state: "disconnected", serverUrl });
+        const server = await getServer(message.serverId);
+        if (!server) {
+          sendResponse({ ok: false, error: "Server tidak ditemukan." });
           return;
         }
         try {
-          const tools = await withSession(() => rpc("tools/list", {}));
-          sendResponse({
-            ok: true,
-            state: "connected",
-            mode,
-            serverUrl,
-            serverInfo: session.serverInfo,
-            toolCount: (tools.tools || []).length,
-          });
+          const tools = await listToolsFor(server);
+          sendResponse({ ok: true, state: "connected", serverInfo: server, toolCount: tools.length });
         } catch (err) {
-          sendResponse({
-            ok: true,
-            state: "error",
-            mode,
-            serverUrl,
-            error: String((err && err.message) || err),
-          });
+          sendResponse({ ok: false, error: String((err && err.message) || err) });
         }
       } else if (message.type === "toolsmith:listTools") {
-        const tools = await withSession(() => rpc("tools/list", {}));
-        sendResponse({ ok: true, tools: tools.tools || [] });
+        const server = await getServer(message.serverId);
+        if (!server) {
+          sendResponse({ ok: false, error: "Server tidak ditemukan." });
+          return;
+        }
+        const tools = await listToolsFor(server);
+        sendResponse({ ok: true, tools });
       } else if (message.type === "toolsmith:callTool") {
-        const result = await withSession(() =>
-          rpc("tools/call", {
+        const server = await getServer(message.serverId);
+        if (!server) {
+          sendResponse({ ok: false, error: "Server tidak ditemukan." });
+          return;
+        }
+        if (message.serverUrl && message.serverUrl !== server.url) {
+          sendResponse({ ok: false, error: "Alamat server berubah. Matikan lalu nyalakan Toolsmith di chat ini." });
+          return;
+        }
+        const result = await withSession(server, (session) =>
+          rpc(server, session, "tools/call", {
             name: message.name,
             arguments: message.arguments || {},
           }),
@@ -445,6 +434,12 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           isError: Boolean(result && result.isError),
           text: toolResultToText(result),
         });
+      } else if (message.type === "toolsmith:connect") {
+        const result = await connectOAuth(message.serverId);
+        sendResponse({ ok: true, mode: result.mode });
+      } else if (message.type === "toolsmith:disconnect") {
+        await disconnectServer(message.serverId);
+        sendResponse({ ok: true });
       } else {
         sendResponse({ ok: false, error: "Unknown message type" });
       }
@@ -454,3 +449,18 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   })();
   return true; // Async response.
 });
+
+// Retry a tool call once when a session goes stale mid-flight.
+async function withSession(server, fn) {
+  let session;
+  try {
+    session = await ensureSession(server);
+    return await fn(session);
+  } catch (err) {
+    if (/session|400|401/i.test(String(err && err.message))) {
+      if (sessions.get(server.id) === session) sessions.delete(server.id);
+      return fn(await ensureSession(server));
+    }
+    throw err;
+  }
+}

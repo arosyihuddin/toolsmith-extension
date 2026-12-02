@@ -3,6 +3,7 @@
 Browser extension that connects web AI chats to your own machine through
 the [Toolsmith MCP server](https://github.com/arosyihuddin/toolsmith-mcp).
 Supported chats: **Google Gemini** (`gemini.google.com`), **Meta AI** (`meta.ai`), and **Ptero** (`ptero.pro`).
+You can add other chat sites from **Pengaturan → Situs chat**.
 
 These web chats have no tool calling of their own. This extension bridges
 the gap with the pattern chat UIs leave open - the DOM:
@@ -10,10 +11,10 @@ the gap with the pattern chat UIs leave open - the DOM:
 1. It injects a **Toolsmith** toggle next to the chat's composer
    (in Gemini's input menu after the **+** button; on Meta AI, in the
    composer's toolbar row next to the **+** button).
-2. Switching it on fetches the live tool list from your MCP server and
+2. Switching it on fetches the live tool lists from your MCP servers and
    sends a setup message (a visible "system prompt") that teaches the
    model the usual LLM tool-calling shape: reply with a fenced
-   `tool_call` block containing `{"name": "...", "arguments": {...}}`.
+   `tool_call` block containing `{"name": "@server/tool", "arguments": {...}}`.
 3. The extension watches the model's answers. When a tool call appears,
    it runs the tool through the MCP server and types the result back as
    the next user message (`[TOOL RESULT ...]`), so the model continues
@@ -76,17 +77,36 @@ then click the **reload** icon on the extension's card in
      only in the extension's local storage and refreshed silently.
    - **Bearer token**: paste a token into the token field and save.
      A fallback for servers without OAuth.
-4. When the status shows **Terhubung**, the options page lists every
-   tool your server offers.
+4. When the status shows **Terhubung**, select the server in the tool
+   permissions list to see its tools. Repeat **+ Tambah server** for each
+   additional MCP endpoint.
 
 ## Use
 
-1. Open a Gemini or Meta AI chat and click the **Toolsmith** toggle
-   next to the composer. It turns **On** and the setup message is
-   sent; the model replies "Siap.".
-2. Ask for something that needs your machine, e.g. "cek sisa disk dan
-   versi kernel PC saya". Watch it call the tools.
+1. Open a supported chat and click **Toolsmith** next to the composer.
+   The setup message lists the server aliases and their tools.
+2. Mention a server in your message, for example `@pc-rumah cek sisa disk`.
+   A label like `PC Rumah` becomes `@pc-rumah`. With several servers,
+   each message that needs tools must mention the servers it can use.
+   You can mention multiple servers, for example `bandingkan sisa disk
+   @pc-rumah dan @vps`. With one configured server, the mention is optional.
 3. Click the toggle again to turn Toolsmith off for that chat.
+
+Turn Toolsmith off and on after adding or renaming a server so the chat
+gets the updated list. Do the same in chats activated before multi-server
+mentions were added.
+
+### Add a chat site
+
+In **Pengaturan → Situs chat**, choose **Tambah DeepSeek** to install the
+preset directly, or **Tambah situs** to add another domain. A custom
+site needs CSS selectors for its message box, send button, and assistant
+responses. If the site has a stop button while generating, add its selector
+so Toolsmith can wait for the response to finish. Save, grant Chrome access
+to that site, and reload the chat tab. If a site changes its page layout,
+use **Ubah** to update its selectors. **Posisi tombol Toolsmith** can point
+to a container for the toggle. Leave this field blank for automatic placement.
+For DeepSeek, **Pakai preset DeepSeek** restores the default selectors in the form.
 
 ## Tool permissions
 

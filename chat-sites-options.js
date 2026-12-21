@@ -95,9 +95,21 @@ function registerChatSite(site) {
 
 async function ensureChatSiteRegistered(site) {
   const existing = await chrome.scripting.getRegisteredContentScripts({ ids: [site.id] });
-  if (existing.length) return false;
-  await registerChatSite(site);
-  return true;
+  const match = chatSiteMatch(site.origin);
+  if (existing.some((script) => script.matches?.includes(match))) {
+    return { changed: false, previous: null };
+  }
+
+  if (existing.length) {
+    await chrome.scripting.unregisterContentScripts({ ids: [site.id] });
+  }
+  try {
+    await registerChatSite(site);
+  } catch (error) {
+    if (existing.length) await chrome.scripting.registerContentScripts(existing);
+    throw error;
+  }
+  return { changed: true, previous: existing[0] || null };
 }
 
 chatSiteForm.addEventListener("submit", async (event) => {
@@ -146,14 +158,19 @@ async function saveChatSite(site, button) {
     if (sites.some((entry) => entry.id !== site.id && chatSiteMatch(entry.origin) === match)) {
       throw new Error("Domain ini sudah ada. Gunakan tombol Ubah pada daftar situs.");
     }
-    const registeredNow = await ensureChatSiteRegistered(site);
+    const registration = await ensureChatSiteRegistered(site);
     try {
       const customChatSites = previous
         ? sites.map((entry) => entry.id === site.id ? site : entry)
         : [...sites, site];
       await chrome.storage.local.set({ customChatSites });
     } catch (error) {
-      if (registeredNow) await chrome.scripting.unregisterContentScripts({ ids: [site.id] });
+      if (registration.changed) {
+        await chrome.scripting.unregisterContentScripts({ ids: [site.id] });
+        if (registration.previous) {
+          await chrome.scripting.registerContentScripts([registration.previous]);
+        }
+      }
       throw error;
     }
 

@@ -97,15 +97,25 @@ class FakeElement {
     return null;
   }
   querySelectorAll(selector) {
+    // Supports "tag", "[attr=value]", "tag[attr=value]" and comma lists.
+    const parts = selector.split(",").map((part) => {
+      const m = /^\s*([a-z]*)(?:\[([\w-]+)=([\w-]+)\])?\s*$/i.exec(part);
+      return m ? { tag: m[1].toUpperCase(), attr: m[2], value: m[3] } : { tag: part.trim().toUpperCase() };
+    });
+    const matches = (el) => parts.some((p) =>
+      (!p.tag || el.tagName === p.tag) && (!p.attr || String(el.attributes[p.attr]) === p.value));
     const out = [];
     const walk = (el) => {
       for (const child of el.children) {
-        if (child.tagName === selector.toUpperCase()) out.push(child);
+        if (matches(child)) out.push(child);
         walk(child);
       }
     };
     walk(this);
     return out;
+  }
+  get parentElement() {
+    return this.parentNode instanceof FakeElement ? this.parentNode : null;
   }
   contains(target) {
     if (target === this) return true;
@@ -125,6 +135,10 @@ class FakeElement {
     if (this.tagName === "INPUT" && type === "checkbox") this.checked = !this.checked;
     if (this.tagName === "INPUT" && type === "radio") this.checked = true;
     if (this.onClick) this.onClick();
+    for (const listener of this.listeners.click || []) listener({ type: "click" });
+    // Like a browser: clicking a submit button submits its form.
+    const submits = (this.tagName === "BUTTON" && (type === "submit" || !type)) || (this.tagName === "INPUT" && type === "submit");
+    if (submits && this.form) this.form.requestSubmit();
   }
   focus() {
     if (this.ownerDocument) this.ownerDocument.activeElement = this;
@@ -265,6 +279,7 @@ function setup({ servers, config, tabs, pages, fetch: fetchImpl } = {}) {
   ];
   const pageMap = pages || { 1: makePage([el("h1", {}, ["Halo"])]), 2: makePage([el("p", {}, ["Lain"])]) };
   const windowUpdates = [];
+  const scriptCalls = [];
   const groups = new Map();
   let nextGroupId = 1;
   let nextTabId = 100;
@@ -274,7 +289,7 @@ function setup({ servers, config, tabs, pages, fetch: fetchImpl } = {}) {
       onMessage: { addListener() {} },
       onStartup: { addListener() {} },
       onInstalled: { addListener() {} },
-      getManifest: () => ({ version: "0.4.1" }),
+      getManifest: () => ({ version: "0.4.2" }),
     },
     storage: {
       onChanged: { addListener: (fn) => storageListeners.push(fn) },
@@ -376,11 +391,12 @@ function setup({ servers, config, tabs, pages, fetch: fetchImpl } = {}) {
     },
     scripting: {
       async executeScript({ target, func, args }) {
+        scriptCalls.push({ tabId: target.tabId, func: func.name, args });
         const page = pageMap[target.tabId];
         if (!page) throw new Error("Cannot access contents of the page");
         // Serialize like the real API: the agent must be self-contained.
         const agent = runInContext(`(${func.toString()})`, page.context);
-        return [{ result: agent(...args) }];
+        return [{ result: await agent(...args) }];
       },
     },
     identity: { getRedirectURL: () => "https://extension.chromiumapp.org/oauth" },
@@ -477,7 +493,7 @@ function setup({ servers, config, tabs, pages, fetch: fetchImpl } = {}) {
     return socket;
   }
 
-  return { timers, stored, chrome, sockets, tabList, pageMap, windowUpdates, groups, context, command, enable, enableAndAuth };
+  return { timers, stored, chrome, sockets, tabList, pageMap, windowUpdates, scriptCalls, groups, context, command, enable, enableAndAuth };
 }
 
 function refOf(snapshot, label) {
@@ -490,9 +506,9 @@ function refOf(snapshot, label) {
 
 // ----------------------------------------------------------------
 
-test("manifest meminta izin tabs dan versi naik ke 0.4.1", () => {
+test("manifest meminta izin tabs dan versi naik ke 0.4.2", () => {
   const manifest = JSON.parse(read("manifest.json"));
-  assert.equal(manifest.version, "0.4.1");
+  assert.equal(manifest.version, "0.4.2");
   assert.ok(manifest.permissions.includes("tabs"));
   // captureVisibleTab needs <all_urls>; http/https patterns are not enough.
   assert.deepEqual(manifest.optional_host_permissions, ["<all_urls>", "https://*/*", "http://*/*"]);
@@ -530,7 +546,7 @@ test("mengaktifkan menghubungkan ke wss://…/browser/ws dan mengirim auth", asy
   assert.equal(auth.token, "tok-123");
   assert.match(auth.clientId, /^browser_[0-9a-f]{16}$/);
   assert.equal(auth.label, "Chrome di Linux");
-  assert.equal(auth.version, "0.4.1");
+  assert.equal(auth.version, "0.4.2");
   // clientId persisted and reused on the next enable.
   assert.equal(env.stored.browserControl.clientId, auth.clientId);
   socket.message({ type: "auth_ok" });
@@ -1088,4 +1104,110 @@ test("fill_credential menolak halaman non-HTTPS", async () => {
   });
   assert.equal(reply.ok, false);
   assert.match(reply.error, /hanya diisi di halaman HTTPS/);
+});
+
+test("type mengetik per karakter dengan event keyboard, menghapus isi lama dulu", async () => {
+  const input = el("input", { type: "text", "aria-label": "Cari", value: "lama" });
+  const seen = [];
+  const origDispatch = input.dispatchEvent.bind(input);
+  input.dispatchEvent = (event) => {
+    if (event.type === "input") seen.push(input.value);
+    return origDispatch(event);
+  };
+  const env = setup({ pages: { 1: makePage([input]) } });
+  await flush();
+  const socket = await env.enableAndAuth();
+  const snap = await env.command(socket, "snapshot", { tabId: 1 });
+  const ref = refOf(snap.result.snapshot, "Cari");
+  const reply = await env.command(socket, "type", { tabId: 1, ref, text: "kopi" }, 11_000);
+  assert.equal(reply.ok, true);
+  assert.equal(input.value, "kopi");
+  // Cleared first, then one input event per character as the text grows.
+  assert.deepEqual(seen, ["", "k", "ko", "kop", "kopi"]);
+  const count = (type) => input.events.filter((name) => name === type).length;
+  assert.equal(count("keydown"), 4);
+  assert.equal(count("keyup"), 4);
+  assert.equal(count("beforeinput"), 4);
+  assert.equal(count("change"), 1);
+});
+
+test("logo client tanpa ikon diambil dari favicon situs resminya dan di-cache", async () => {
+  const fetched = [];
+  const env = setup({
+    async fetch(url) {
+      fetched.push(url);
+      if (url === "https://claude.ai/favicon.ico") {
+        return new Response(new Uint8Array([0, 0, 1, 0, 1, 0]), { headers: { "content-type": "image/vnd.microsoft.icon" } });
+      }
+      if (url === "https://openai.com/favicon.ico") return new Response("<html>", { status: 404, headers: { "content-type": "text/html" } });
+      if (url.startsWith("https://www.google.com/s2/favicons?domain=openai.com")) {
+        return new Response(new Uint8Array([137, 80, 78, 71]), { headers: { "content-type": "image/png" } });
+      }
+      throw new Error("fetch tak terduga: " + url);
+    },
+  });
+  await flush();
+  const socket = await env.enableAndAuth();
+  const send = (id, caller) => socket.message({ type: "command", id, method: "tabs.new", params: {}, caller });
+  const overlayIcon = () => {
+    const call = env.scriptCalls.filter((c) => c.func === "toolsmithOverlay" && c.args[0] === "show").at(-1);
+    return call && call.args[1] && call.args[1].client && call.args[1].client.icon;
+  };
+
+  send("c1", { name: "claude-code", title: "Claude Code" });
+  await flush();
+  assert.match(overlayIcon() || "", /^data:image\/vnd\.microsoft\.icon;base64,/);
+
+  send("c2", { name: "codex-mcp-client" });
+  await flush();
+  assert.match(overlayIcon() || "", /^data:image\/png;base64,/, "fallback ke layanan favicon");
+
+  // Cached in storage: a second Claude tab does not fetch again.
+  const before = fetched.length;
+  send("c3", { name: "claude-ai", title: "Claude" });
+  await flush();
+  assert.equal(fetched.length, before);
+  assert.ok(env.stored.browserClientIcons["claude.ai"].data);
+});
+
+test("submit tanpa <form> mengklik tombol Submit/Login di dekat kolom, bukan Sign up", async () => {
+  const clicks = [];
+  const user = el("input", { type: "text", "aria-label": "Username" });
+  const pass = el("input", { type: "password", "aria-label": "Password" });
+  const signup = el("button", {}, ["Sign up"]);
+  const login = el("button", {}, ["Log in"]);
+  signup.addEventListener("click", () => clicks.push("signup"));
+  login.addEventListener("click", () => clicks.push("login"));
+  const box = el("div", {}, [user, pass, signup, login]);
+  const env = setup({ pages: { 1: makePage([box], "https://login.example.com/") } });
+  await flush();
+  const socket = await env.enableAndAuth();
+  const snap = await env.command(socket, "snapshot", { tabId: 1 });
+  const reply = await env.command(socket, "fill_credential", {
+    tabId: 1, ref: refOf(snap.result.snapshot, "Password"), usernameRef: refOf(snap.result.snapshot, "Username"),
+    credential: "demo", domains: ["example.com"], submit: true,
+    secret: { username: "student", password: "Password123" },
+  }, 11_000);
+  assert.equal(reply.ok, true, reply.error);
+  assert.equal(reply.result.submitted, true);
+  assert.equal(reply.result.submitVia, "button");
+  assert.equal(reply.result.submitButton, "Log in");
+  assert.deepEqual(clicks, ["login"]);
+  assert.doesNotMatch(JSON.stringify(reply), /Password123/);
+});
+
+test("klik <select> memberi petunjuk select_option; select ganda tampil sebagai listbox", async () => {
+  const single = el("select", { name: "dropdown" }, [el("option", { value: "dd1" }, ["Item 1"]), el("option", { value: "dd2" }, ["Item 2"])]);
+  const multi = el("select", { name: "multipleselect[]", size: "3", multiple: "multiple" }, [el("option", { value: "m1" }, ["Satu"]), el("option", { value: "m2" }, ["Dua"])]);
+  const env = setup({ pages: { 1: makePage([single, multi]) } });
+  await flush();
+  const socket = await env.enableAndAuth();
+  const snap = await env.command(socket, "snapshot", { tabId: 1 });
+  assert.match(snap.result.snapshot, /- combobox "dropdown" \[ref=e\d+\]/);
+  assert.match(snap.result.snapshot, /- listbox "multipleselect" \[ref=e\d+\]/);
+  const ref = refOf(snap.result.snapshot, "dropdown");
+  const clicked = await env.command(socket, "click", { tabId: 1, ref }, 11_000);
+  assert.equal(clicked.ok, true, clicked.error);
+  assert.match(clicked.result.hint, /browser_select_option/);
+  assert.match(clicked.result.hint, /Item 1, Item 2/);
 });

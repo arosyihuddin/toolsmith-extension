@@ -533,6 +533,56 @@ async function bcRunAgent(tabId, action, payload) {
   return result;
 }
 
+// One step back/forward in the tab's history.
+//
+// chrome.tabs.goBack/goForward follow Chrome's back-button rules, which
+// skip entries the user never interacted with - every page the agent
+// opened or clicked to - so in an agent tab they jump far back or fail.
+// history.back()/forward() inside the page moves exactly one entry, so
+// that comes first; the tabs API is the fallback for pages scripts cannot
+// run in (chrome:// and similar).
+async function bcHistoryStep(tab, method) {
+  const before = await chrome.tabs.get(tab.id).catch(() => tab);
+  const beforeUrl = (before && before.url) || "";
+  let ranInPage = false;
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId: tab.id },
+      func: (direction) => {
+        if (direction === "back") history.back();
+        else history.forward();
+      },
+      args: [method],
+    });
+    ranInPage = true;
+  } catch {
+    ranInPage = false;
+  }
+  if (ranInPage) {
+    // history.back() is asynchronous and silent when there is nowhere to
+    // go, so watch the tab: a new URL or a load means it moved.
+    const deadline = Date.now() + 2000;
+    while (Date.now() < deadline) {
+      await bcSleep(100);
+      const now = await chrome.tabs.get(tab.id).catch(() => null);
+      if (!now) break;
+      if ((now.url || "") !== beforeUrl || now.status === "loading") return;
+    }
+    throw new Error(method === "back"
+      ? "Tidak ada halaman sebelumnya di riwayat tab ini."
+      : "Tidak ada halaman berikutnya di riwayat tab ini.");
+  }
+  try {
+    if (method === "back") await chrome.tabs.goBack(tab.id);
+    else await chrome.tabs.goForward(tab.id);
+  } catch (err) {
+    const reason = String((err && err.message) || err);
+    throw new Error(/history|next page|previous page/i.test(reason)
+      ? (method === "back" ? "Tidak ada halaman sebelumnya di riwayat tab ini." : "Tidak ada halaman berikutnya di riwayat tab ini.")
+      : `Gagal ${method === "back" ? "kembali" : "maju"}: ${reason}`);
+  }
+}
+
 async function bcSnapshotOf(tab) {
   const result = await bcRunAgent(tab.id, "snapshot", {});
   const fresh = await chrome.tabs.get(tab.id).catch(() => tab);
@@ -626,8 +676,9 @@ async function bcExecute(method, params) {
       await bcAttachTab(tab);
       await bcOverlay(tab.id, "point", { ref: params.ref });
       await bcOverlay(tab.id, "click-fx");
-      await bcRunAgent(tab.id, "click", { ref: params.ref });
-      return bcSnapshotAfterAction(tab);
+      const clicked = await bcRunAgent(tab.id, "click", { ref: params.ref });
+      const after = await bcSnapshotAfterAction(tab);
+      return clicked.hint ? { ...after, hint: clicked.hint } : after;
     }
     case "type": {
       if (!params.ref) throw new Error("type membutuhkan ref dari snapshot.");
@@ -636,12 +687,15 @@ async function bcExecute(method, params) {
       await bcAttachTab(tab);
       await bcOverlay(tab.id, "point", { ref: params.ref });
       await bcOverlay(tab.id, "click-fx");
-      await bcRunAgent(tab.id, "type", {
+      const typed = await bcRunAgent(tab.id, "type", {
         ref: params.ref,
         text: params.text === undefined || params.text === null ? "" : String(params.text),
         submit: Boolean(params.submit),
       });
-      return bcSnapshotAfterAction(tab);
+      const after = await bcSnapshotAfterAction(tab);
+      return params.submit
+        ? { ...after, submitted: Boolean(typed.submitted), submitVia: typed.submitVia || "none", submitButton: typed.submitButton || "" }
+        : after;
     }
     case "press_key": {
       if (!params.key) throw new Error("press_key membutuhkan key.");
@@ -694,16 +748,8 @@ async function bcExecute(method, params) {
       const tab = await bcResolveTab(params.tabId);
       await bcAssertToolsmithMayAct(method, tab);
       await bcAttachTab(tab);
-      try {
-        if (method === "back") await chrome.tabs.goBack(tab.id);
-        else if (method === "forward") await chrome.tabs.goForward(tab.id);
-        else await chrome.tabs.reload(tab.id);
-      } catch (err) {
-        if (method === "reload") throw err;
-        throw new Error(method === "back"
-          ? "Tidak ada halaman sebelumnya di riwayat tab ini."
-          : "Tidak ada halaman berikutnya di riwayat tab ini.");
-      }
+      if (method === "reload") await chrome.tabs.reload(tab.id);
+      else await bcHistoryStep(tab, method);
       await bcSleep(150);
       const loaded = await bcWaitForLoad(tab.id, BROWSER_NAV_TIMEOUT_MS);
       const fresh = await chrome.tabs.get(tab.id).catch(() => tab);
@@ -801,7 +847,13 @@ async function bcExecute(method, params) {
         domains,
       });
       const after = await bcSnapshotAfterAction(tab);
-      return { ...after, credential: params.credential, filled: result.filled, submitted: result.submitted };
+      return {
+        ...after,
+        credential: params.credential,
+        filled: result.filled,
+        submitted: Boolean(result.submitted),
+        ...(params.submit ? { submitVia: result.submitVia || "none", submitButton: result.submitButton || "" } : {}),
+      };
     }
     case "get_text": {
       const tab = await bcResolveTab(params.tabId);
@@ -873,7 +925,7 @@ function toolsmithPageAgent(action, payload) {
     var tag = tagOf(el);
     if (tag === "a") return hasAttr(el, "href") ? "link" : null;
     if (tag === "button") return "button";
-    if (tag === "select") return "combobox";
+    if (tag === "select") return (el.multiple || Number(attr(el, "size") || 0) > 1) ? "listbox" : "combobox";
     if (tag === "textarea") return "textbox";
     if (tag === "input") {
       var type = inputType(el);
@@ -904,7 +956,7 @@ function toolsmithPageAgent(action, payload) {
 
   var INTERACTIVE_ROLES = {
     button: 1, link: 1, checkbox: 1, radio: 1, textbox: 1,
-    searchbox: 1, combobox: 1, spinbutton: 1, slider: 1,
+    searchbox: 1, combobox: 1, listbox: 1, spinbutton: 1, slider: 1,
     switch: 1, tab: 1, menuitem: 1, option: 1,
   };
 
@@ -982,6 +1034,37 @@ function toolsmithPageAgent(action, payload) {
     if (placeholder) return cap(placeholder, 120);
     var title = attr(el, "title");
     if (title) return cap(title, 120);
+    if (tag === "input" || tag === "select" || tag === "textarea") {
+      // Unlinked labels: "Dropdown:<br><select>" - use the text right
+      // before the control, else its name attribute.
+      // Checkboxes and radios are labelled after the box ("[x] Item"),
+      // other fields before it ("Name: [____]").
+      var choice = tag === "input" && (inputType(el) === "checkbox" || inputType(el) === "radio");
+      var near = choice ? siblingLabel(el, "nextSibling") : siblingLabel(el, "previousSibling");
+      if (near) return cap(near, 80);
+      var fieldName = String(attr(el, "name") || "").replace(/\[\]$/, "");
+      if (fieldName) return cap(fieldName, 80);
+    }
+    return "";
+  }
+
+  function siblingLabel(el, direction) {
+    var node = el[direction];
+    for (var steps = 0; node && steps < 4; steps++, node = node[direction]) {
+      if (node.nodeType === 3) {
+        var text = collapse(node.textContent);
+        if (text) return text.length <= 80 ? text.replace(/:$/, "") : "";
+        continue;
+      }
+      var t = tagOf(node);
+      if (t === "br") continue;
+      if ((t === "label" || t === "span" || t === "b" || t === "strong") &&
+          !(node.querySelector && node.querySelector("input,select,textarea,button"))) {
+        var inner = collapse(node.textContent);
+        return inner && inner.length <= 80 ? inner.replace(/:$/, "") : "";
+      }
+      return "";
+    }
     return "";
   }
 
@@ -1206,6 +1289,20 @@ function toolsmithPageAgent(action, payload) {
 
   function clickRef(ref) {
     var el = elementForRef(ref);
+    pressElement(el);
+    if (tagOf(el) === "select") {
+      var names = [];
+      for (var i = 0; i < (el.options || []).length && i < 50; i++) names.push(collapse(el.options[i].textContent));
+      return {
+        ok: true,
+        hint: "Ini dropdown bawaan browser (<select>): daftarnya tidak bisa dibuka lewat klik dan tidak terlihat di screenshot. " +
+          "Pakai browser_select_option dengan ref " + ref + " dan values berisi teks atau value opsi. Opsi: " + names.join(", "),
+      };
+    }
+    return { ok: true };
+  }
+
+  function pressElement(el) {
     if (el.scrollIntoView) {
       try {
         el.scrollIntoView({ block: "center", inline: "center" });
@@ -1224,7 +1321,6 @@ function toolsmithPageAgent(action, payload) {
     dispatch(el, mouseEvent("mouseup"));
     if (el.click) el.click();
     else dispatch(el, mouseEvent("click"));
-    return { ok: true };
   }
 
   // Native value setter so frameworks (React) see the change.
@@ -1253,6 +1349,186 @@ function toolsmithPageAgent(action, payload) {
     }
     dispatch(el, event);
     dispatch(el, new Event("change", { bubbles: true, cancelable: true }));
+  }
+
+  // ---- typing ------------------------------------------------------
+  // Text is entered one character at a time with the same events a
+  // keyboard produces (keydown, beforeinput, input, keyup), so the user
+  // sees it being typed and sites that react per keystroke work. The pace
+  // is fixed per text (no random jitter): ~35 ms per character, faster
+  // for long text so a call stays within a few seconds.
+  function wait(ms) {
+    var timer = (window && window.setTimeout) || (typeof setTimeout === "function" ? setTimeout : null);
+    return new Promise(function (resolve) {
+      if (!timer || ms <= 0) return resolve();
+      timer.call(window, resolve, ms);
+    });
+  }
+
+  function charDelay(length) {
+    if (!length) return 0;
+    return Math.max(6, Math.min(35, Math.floor(3000 / length)));
+  }
+
+  function inputEvent(type, inputType, data) {
+    try {
+      return new InputEvent(type, { bubbles: true, cancelable: type === "beforeinput", inputType: inputType, data: data });
+    } catch (e) {
+      return new Event(type, { bubbles: true, cancelable: type === "beforeinput" });
+    }
+  }
+
+  function codeForChar(ch) {
+    if (/^[a-z]$/i.test(ch)) return "Key" + ch.toUpperCase();
+    if (/^[0-9]$/.test(ch)) return "Digit" + ch;
+    if (ch === " ") return "Space";
+    return "";
+  }
+
+  function clearField(el) {
+    if (el.isContentEditable) {
+      if (!collapse(el.textContent)) return;
+      var cleared = false;
+      try {
+        var range = document.createRange();
+        range.selectNodeContents(el);
+        var sel = window.getSelection();
+        sel.removeAllRanges();
+        sel.addRange(range);
+        cleared = document.execCommand && document.execCommand("delete", false);
+      } catch (e) { /* fall back below */ }
+      if (!cleared) {
+        el.textContent = "";
+        dispatch(el, inputEvent("input", "deleteContentBackward", null));
+      }
+      return;
+    }
+    if (!String(el.value || "")) return;
+    setNativeValue(el, "");
+    dispatch(el, inputEvent("input", "deleteContentBackward", null));
+  }
+
+  function insertChar(el, ch) {
+    var multiline = el.isContentEditable || tagOf(el) === "textarea";
+    if (ch === "\r") return;
+    if (ch === "\n" && !multiline) return;
+    var inputType = ch === "\n" ? "insertLineBreak" : "insertText";
+    var key = ch === "\n" ? "Enter" : ch;
+    var code = ch === "\n" ? "Enter" : codeForChar(ch);
+    var keyCode = ch === "\n" ? 13 : ch.toUpperCase().charCodeAt(0);
+    dispatch(el, keyEvent("keydown", key, code, keyCode));
+    dispatch(el, keyEvent("keypress", key, code, ch === "\n" ? 13 : ch.charCodeAt(0)));
+    var before = el.isContentEditable ? el.textContent : String(el.value || "");
+    dispatch(el, inputEvent("beforeinput", inputType, ch === "\n" ? null : ch));
+    var after = el.isContentEditable ? el.textContent : String(el.value || "");
+    if (after === before) {
+      if (el.isContentEditable) {
+        var done = false;
+        try {
+          done = document.execCommand && document.execCommand(ch === "\n" ? "insertLineBreak" : "insertText", false, ch);
+        } catch (e) { done = false; }
+        if (!done) {
+          el.textContent = String(el.textContent || "") + ch;
+          dispatch(el, inputEvent("input", inputType, ch));
+        }
+      } else {
+        setNativeValue(el, String(el.value || "") + ch);
+        dispatch(el, inputEvent("input", inputType, ch === "\n" ? null : ch));
+      }
+    }
+    dispatch(el, keyEvent("keyup", key, code, keyCode));
+  }
+
+  function typeInto(el, text) {
+    if (el.focus) {
+      try { el.focus(); } catch (e) { /* not focusable */ }
+    }
+    clearField(el);
+    var chars = Array.from(String(text));
+    var delay = charDelay(chars.length);
+    var index = 0;
+    function next() {
+      if (index >= chars.length) {
+        if (!el.isContentEditable) dispatch(el, new Event("change", { bubbles: true, cancelable: true }));
+        return Promise.resolve();
+      }
+      insertChar(el, chars[index++]);
+      return wait(delay).then(next);
+    }
+    return next();
+  }
+
+  // ---- submit ------------------------------------------------------
+  // A synthetic Enter does not submit anything (browsers ignore untrusted
+  // key events), so submitting means: click the form's submit button, or
+  // requestSubmit() the form, or - for pages without a <form>, common in
+  // JS apps - click the submit-looking button next to the field.
+  var SUBMIT_WORDS = /submit|log ?in|sign ?in|masuk|kirim|lanjut|continue|next|berikutnya|verif|konfirmasi|confirm|^go$|^ok$/i;
+  var NOT_SUBMIT_WORDS = /sign ?up|daftar|register|forgot|lupa|reset|cancel|batal|show|tampil|hide|sembunyi|google|facebook|apple|github|microsoft|twitter|clear|hapus/i;
+
+  function controlName(el) {
+    var role = roleOf(el) || "button";
+    var name = "";
+    try { name = nameOf(el, role) || ""; } catch (e) { name = ""; }
+    if (!name) name = collapse(el.value || el.textContent || attr(el, "aria-label") || attr(el, "title") || "");
+    return collapse(name);
+  }
+
+  function isSubmitType(el) {
+    var type = String(attr(el, "type") || "").toLowerCase();
+    return (tagOf(el) === "input" && (type === "submit" || type === "image")) ||
+      (tagOf(el) === "button" && (type === "submit" || (!type && !!el.form)));
+  }
+
+  function usableControl(el) {
+    return el && !isHidden(el) && !el.disabled && String(attr(el, "aria-disabled")) !== "true";
+  }
+
+  function findSubmitButton(field) {
+    var selector = "button, input[type=submit], input[type=image], input[type=button], [role=button]";
+    var node = field.parentElement;
+    for (var level = 0; node && level < 7; level++, node = node.parentElement) {
+      var list = node.querySelectorAll ? node.querySelectorAll(selector) : [];
+      var best = null, bestScore = 0;
+      for (var i = 0; i < list.length; i++) {
+        var c = list[i];
+        if (!usableControl(c)) continue;
+        var label = controlName(c);
+        var submitType = isSubmitType(c);
+        if (NOT_SUBMIT_WORDS.test(label) && !submitType) continue;
+        var score = (submitType ? 3 : 0) + (SUBMIT_WORDS.test(label) ? 2 : 0);
+        // Prefer controls after the field in document order.
+        if (score && field.compareDocumentPosition && (field.compareDocumentPosition(c) & 4)) score += 1;
+        if (score > bestScore) { best = c; bestScore = score; }
+      }
+      if (best && bestScore >= 2) return best;
+      if (node === document.body) break;
+    }
+    return null;
+  }
+
+  function submitFrom(el) {
+    var form = el.form || (el.closest ? el.closest("form") : null);
+    if (form) {
+      var inForm = null;
+      var controls = form.querySelectorAll ? form.querySelectorAll("button, input[type=submit], input[type=image]") : [];
+      for (var i = 0; i < controls.length; i++) {
+        if (isSubmitType(controls[i]) && usableControl(controls[i])) { inForm = controls[i]; break; }
+      }
+      if (inForm) {
+        pressElement(inForm);
+        return { submitted: true, via: "button", button: controlName(inForm) };
+      }
+      if (form.requestSubmit) form.requestSubmit();
+      else if (form.submit) form.submit();
+      return { submitted: true, via: "form" };
+    }
+    var button = findSubmitButton(el);
+    if (button) {
+      pressElement(button);
+      return { submitted: true, via: "button", button: controlName(button) };
+    }
+    return { submitted: false, via: "none" };
   }
 
   function typeRef(ref, text, submit) {
@@ -1305,12 +1581,12 @@ function toolsmithPageAgent(action, payload) {
           fireInput(el);
         }
       }
-    } else if (el.isContentEditable) {
-      el.textContent = text;
-      fireInput(el);
-    } else if (tag === "input" || tag === "textarea") {
-      setNativeValue(el, text);
-      fireInput(el);
+    } else if (el.isContentEditable || tag === "input" || tag === "textarea") {
+      return typeInto(el, text).then(function () {
+        if (!submit) return { ok: true };
+        var sent = submitFrom(el);
+        return { ok: true, submitted: sent.submitted, submitVia: sent.via, submitButton: sent.button || "" };
+      });
     } else {
       throw new Error(
         "Elemen " + ref + " (" + (roleOf(el) || tag) + ") tidak bisa diisi teks. " +
@@ -1319,14 +1595,8 @@ function toolsmithPageAgent(action, payload) {
     }
 
     if (submit) {
-      dispatch(el, keyEvent("keydown", "Enter", "Enter", 13));
-      dispatch(el, keyEvent("keypress", "Enter", "Enter", 13));
-      dispatch(el, keyEvent("keyup", "Enter", "Enter", 13));
-      var form = el.form || (el.closest ? el.closest("form") : null);
-      if (form) {
-        if (form.requestSubmit) form.requestSubmit();
-        else if (form.submit) form.submit();
-      }
+      var sent = submitFrom(el);
+      return { ok: true, submitted: sent.submitted, submitVia: sent.via, submitButton: sent.button || "" };
     }
     return { ok: true };
   }
@@ -1421,36 +1691,20 @@ function toolsmithPageAgent(action, payload) {
       }
     }
     var filled = [];
-    function put(el, value) {
-      if (el.focus) {
-        try { el.focus(); } catch (e) { /* not focusable */ }
-      }
-      setNativeValue(el, value);
-      fireInput(el);
+    if (userEl && p.mask) {
+      window.__toolsmithMasked = window.__toolsmithMasked || new WeakSet();
+      window.__toolsmithMasked.add(userEl);
     }
-    if (userEl) {
-      put(userEl, String(p.username || ""));
-      if (p.mask) {
-        window.__toolsmithMasked = window.__toolsmithMasked || new WeakSet();
-        window.__toolsmithMasked.add(userEl);
-      }
-      filled.push("username");
-    }
-    put(passwordEl, String(p.password || ""));
-    filled.push("password");
-    var submitted = false;
-    if (p.submit) {
-      dispatch(passwordEl, keyEvent("keydown", "Enter", "Enter", 13));
-      dispatch(passwordEl, keyEvent("keypress", "Enter", "Enter", 13));
-      dispatch(passwordEl, keyEvent("keyup", "Enter", "Enter", 13));
-      var form = passwordEl.form || (passwordEl.closest ? passwordEl.closest("form") : null);
-      if (form) {
-        if (form.requestSubmit) form.requestSubmit();
-        else if (form.submit) form.submit();
-        submitted = true;
-      }
-    }
-    return { ok: true, filled: filled, submitted: submitted };
+    var typing = userEl
+      ? typeInto(userEl, String(p.username || "")).then(function () { filled.push("username"); })
+      : Promise.resolve();
+    return typing
+      .then(function () { return typeInto(passwordEl, String(p.password || "")); })
+      .then(function () {
+        filled.push("password");
+        var sent = p.submit ? submitFrom(passwordEl) : { submitted: false, via: "" };
+        return { ok: true, filled: filled, submitted: sent.submitted, submitVia: sent.via, submitButton: sent.button || "" };
+      });
   }
 
   // ---- scroll -------------------------------------------------------
@@ -1465,19 +1719,95 @@ function toolsmithPageAgent(action, payload) {
     };
   }
 
+  // Smooth, eased scroll so the user can follow it. Duration grows with
+  // distance (about 0.35-1.2 s). Timer based rather than
+  // requestAnimationFrame so it still finishes in a background tab.
+  function scrollPosition(box, isPage) {
+    return isPage
+      ? { x: window.scrollX || 0, y: window.scrollY || 0 }
+      : { x: box.scrollLeft || 0, y: box.scrollTop || 0 };
+  }
+
+  function jumpTo(box, isPage, left, top) {
+    if (isPage) window.scrollTo({ left: left, top: top, behavior: "instant" });
+    else box.scrollTo({ left: left, top: top, behavior: "instant" });
+  }
+
+  function animateScroll(box, isPage, left, top) {
+    var start = scrollPosition(box, isPage);
+    var dx = left - start.x, dy = top - start.y;
+    var distance = Math.sqrt(dx * dx + dy * dy);
+    var timer = (window && window.setTimeout) || (typeof setTimeout === "function" ? setTimeout : null);
+    var reduce = false;
+    try { reduce = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches; } catch (e) { reduce = false; }
+    if (!timer || distance < 2 || reduce) {
+      jumpTo(box, isPage, left, top);
+      return Promise.resolve();
+    }
+    var duration = Math.max(350, Math.min(1200, 250 + distance * 0.45));
+    var now = function () { return (window.performance && window.performance.now) ? window.performance.now() : Date.now(); };
+    var began = now();
+    var ease = function (t) { return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2; };
+    return new Promise(function (resolve) {
+      function step() {
+        var t = Math.min(1, (now() - began) / duration);
+        var k = ease(t);
+        jumpTo(box, isPage, Math.round(start.x + dx * k), Math.round(start.y + dy * k));
+        if (t >= 1) return resolve();
+        timer.call(window, step, 16);
+      }
+      step();
+    });
+  }
+
+  function scrollParent(el) {
+    var node = el && el.parentElement;
+    while (node && node !== document.body && node !== document.documentElement) {
+      var style = window.getComputedStyle ? window.getComputedStyle(node) : null;
+      var overflow = style ? String(style.overflowY || "") + String(style.overflow || "") : "";
+      if (/(auto|scroll|overlay)/.test(overflow) && node.scrollHeight > node.clientHeight + 1) return node;
+      node = node.parentElement;
+    }
+    return null;
+  }
+
   function scrollAction(p) {
     var page = document.scrollingElement || document.documentElement || document.body;
-    // Only a ref: bring it into view.
+    // Only a ref: bring it into view (centered), smoothly.
     if (p.ref && !p.direction && !p.to) {
       var target = elementForRef(p.ref);
-      try {
-        target.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" });
-      } catch (e) {
+      var holder = scrollParent(target);
+      var inPage = !holder;
+      var rect = target.getBoundingClientRect ? target.getBoundingClientRect() : null;
+      if (!rect) {
         if (target.scrollIntoView) target.scrollIntoView();
+        var flat = scrollState(page, true);
+        flat.target = "element";
+        return { ok: true, scroll: flat };
       }
-      var state = scrollState(page, true);
-      state.target = "element";
-      return { ok: true, scroll: state };
+      var box0 = inPage ? page : holder;
+      var at = scrollPosition(box0, inPage);
+      var frame = inPage
+        ? { top: 0, left: 0, height: window.innerHeight, width: window.innerWidth }
+        : holder.getBoundingClientRect();
+      var goTop = at.y + (rect.top - frame.top) - (frame.height / 2 - rect.height / 2);
+      var lim = scrollState(box0, inPage);
+      goTop = Math.max(0, Math.min(lim.maxY, goTop));
+      return animateScroll(box0, inPage, at.x, goTop)
+        .then(function () {
+          // Inside a scrolling box: also bring the box's target on screen.
+          if (inPage || !target.getBoundingClientRect) return null;
+          var r = target.getBoundingClientRect();
+          if (r.top >= 0 && r.bottom <= window.innerHeight) return null;
+          var y = (window.scrollY || 0) + r.top - (window.innerHeight / 2 - r.height / 2);
+          var pageLim = scrollState(page, true);
+          return animateScroll(page, true, window.scrollX || 0, Math.max(0, Math.min(pageLim.maxY, y)));
+        })
+        .then(function () {
+          var state = scrollState(page, true);
+          state.target = "element";
+          return { ok: true, scroll: state };
+        });
     }
     var box = page;
     var isPage = true;
@@ -1504,12 +1834,14 @@ function toolsmithPageAgent(action, payload) {
       else if (p.direction === "right") left += step;
       else if (p.direction === "left") left -= step;
     }
-    if (isPage) window.scrollTo({ left: left, top: top, behavior: "instant" });
-    else box.scrollTo({ left: left, top: top, behavior: "instant" });
-    var after = scrollState(box, isPage);
-    after.moved = after.x !== before.x || after.y !== before.y;
-    after.target = isPage ? "page" : "element";
-    return { ok: true, scroll: after };
+    left = Math.max(0, Math.min(before.maxX, left));
+    top = Math.max(0, Math.min(before.maxY, top));
+    return animateScroll(box, isPage, left, top).then(function () {
+      var after = scrollState(box, isPage);
+      after.moved = after.x !== before.x || after.y !== before.y;
+      after.target = isPage ? "page" : "element";
+      return { ok: true, scroll: after };
+    });
   }
 
   // ---- select -------------------------------------------------------
@@ -1677,15 +2009,24 @@ function toolsmithPageAgent(action, payload) {
     };
   }
 
+  function settle(value) {
+    if (value && typeof value.then === "function") {
+      return value.then(null, function (err) {
+        return { ok: false, error: String((err && err.message) || err) };
+      });
+    }
+    return value;
+  }
+
   try {
+    if (action === "fill-credential") return settle(fillCredential(payload));
+    if (action === "type") return settle(typeRef(payload.ref, payload.text, payload.submit));
     if (action === "snapshot") return snapshot();
-    if (action === "scroll") return scrollAction(payload);
-    if (action === "fill-credential") return fillCredential(payload);
+    if (action === "scroll") return settle(scrollAction(payload));
     if (action === "select") return selectAction(payload.ref, payload.values);
     if (action === "wait-check") return waitCheck(payload);
     if (action === "get-text") return getText(payload);
     if (action === "click") return clickRef(payload.ref);
-    if (action === "type") return typeRef(payload.ref, payload.text, payload.submit);
     if (action === "press") return pressKey(payload.key);
     return { ok: false, error: "Aksi halaman tidak dikenal: " + action };
   } catch (err) {
@@ -1772,7 +2113,7 @@ function bcCallerLabel(caller) {
 }
 
 // Page CSPs often block remote images; hand the overlay a data URL.
-async function bcIconData(src) {
+async function bcIconData(src, maxBytes = 150_000) {
   if (!src) return "";
   if (src.startsWith("data:")) return src;
   if (bcIconCache.has(src)) return bcIconCache.get(src);
@@ -1780,9 +2121,9 @@ async function bcIconData(src) {
   try {
     const response = await fetch(src, { credentials: "omit", referrerPolicy: "no-referrer" });
     const type = (response.headers.get("content-type") || "").split(";")[0].trim();
-    if (response.ok && /^image\/(png|jpeg|webp|gif|svg\+xml)$/.test(type)) {
+    if (response.ok && /^image\/(png|jpeg|webp|gif|svg\+xml|x-icon|vnd\.microsoft\.icon)$/.test(type)) {
       const bytes = new Uint8Array(await response.arrayBuffer());
-      if (bytes.length <= 150_000) {
+      if (bytes.length > 0 && bytes.length <= maxBytes) {
         let binary = "";
         for (let i = 0; i < bytes.length; i += 0x8000) {
           binary += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
@@ -1797,9 +2138,68 @@ async function bcIconData(src) {
   return data;
 }
 
+// Known MCP clients -> their official site. When a client sends no icon
+// in clientInfo, the overlay shows that site's own favicon (like a browser
+// tab does). Order matters: "cursor-vscode" must match Cursor first.
+const BC_CLIENT_SITES = [
+  [/cursor/i, "cursor.com"],
+  [/windsurf|codeium/i, "windsurf.com"],
+  [/claude|anthropic/i, "claude.ai"],
+  [/chatgpt/i, "chatgpt.com"],
+  [/openai|codex/i, "openai.com"],
+  [/gemini/i, "gemini.google.com"],
+  [/copilot|github/i, "github.com"],
+  [/visual studio code|vs ?code/i, "code.visualstudio.com"],
+  [/\bzed\b/i, "zed.dev"],
+  [/\bcline\b/i, "cline.bot"],
+  [/\broo\b|roo-?code/i, "roocode.com"],
+  [/\bcontinue\b/i, "continue.dev"],
+  [/kiro/i, "kiro.dev"],
+  [/lm ?studio/i, "lmstudio.ai"],
+  [/raycast/i, "raycast.com"],
+  [/\bwarp\b/i, "warp.dev"],
+  [/jetbrains|intellij|pycharm|webstorm|goland|phpstorm|rider/i, "jetbrains.com"],
+  [/perplexity/i, "perplexity.ai"],
+  [/mistral|le ?chat/i, "mistral.ai"],
+];
+const BC_BRAND_KEY = "browserClientIcons";
+const BC_BRAND_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const bcBrandFlights = new Map();
+
+function bcClientSite(name) {
+  const text = String(name || "");
+  for (const [pattern, site] of BC_CLIENT_SITES) if (pattern.test(text)) return site;
+  return "";
+}
+
+// The site's own /favicon.ico first; Google's favicon service as a
+// fallback for sites without one (or with a very large .ico).
+async function bcBrandIcon(site) {
+  if (!site) return "";
+  if (bcBrandFlights.has(site)) return bcBrandFlights.get(site);
+  const flight = (async () => {
+    const stored = (await chrome.storage.local.get(BC_BRAND_KEY).catch(() => ({})))[BC_BRAND_KEY] || {};
+    const hit = stored[site];
+    if (hit && hit.data && Date.now() - hit.at < BC_BRAND_TTL_MS) return hit.data;
+    const data =
+      (await bcIconData(`https://${site}/favicon.ico`, 40_000)) ||
+      (await bcIconData(`https://www.google.com/s2/favicons?domain=${encodeURIComponent(site)}&sz=64`, 40_000));
+    if (data) {
+      const next = (await chrome.storage.local.get(BC_BRAND_KEY).catch(() => ({})))[BC_BRAND_KEY] || {};
+      next[site] = { data, at: Date.now() };
+      await chrome.storage.local.set({ [BC_BRAND_KEY]: next }).catch(() => {});
+    }
+    return data;
+  })().finally(() => bcBrandFlights.delete(site));
+  bcBrandFlights.set(site, flight);
+  return flight;
+}
+
 async function bcClientForOverlay(record) {
   const name = (record.client && record.client.name) || record.server || "Toolsmith";
-  const icon = await bcIconData(record.client && record.client.icon);
+  const icon =
+    (await bcIconData(record.client && record.client.icon)) ||
+    (await bcBrandIcon(bcClientSite(name)));
   return { name, icon };
 }
 
@@ -1958,13 +2358,14 @@ async function bcGroupTab(tab) {
 
 // --- overlay ----------------------------------------------------
 
-async function bcOverlay(tabId, action, payload) {
+async function bcOverlay(tabId, action, payload, { immediately = false } = {}) {
   if (!chrome.scripting || !chrome.scripting.executeScript) return null;
   try {
     const results = await chrome.scripting.executeScript({
       target: { tabId },
       func: toolsmithOverlay,
       args: [action, payload || {}],
+      ...(immediately ? { injectImmediately: true } : {}),
     });
     return (results && results[0] && results[0].result) || null;
   } catch {
@@ -2059,21 +2460,49 @@ async function bcHandleMessage(message, sender) {
   return { ok: false, error: "Unknown message type" };
 }
 
-// Keep the overlay across navigations and forget closed tabs.
+// Keep the overlay across navigations and reloads, and forget closed tabs.
+//
+// A reload or navigation replaces the page, frame included. Waiting for
+// "complete" leaves the tab without a frame until every image and script
+// has loaded, so the frame is put back as soon as the new document exists:
+// while the tab is loading it is re-injected right away (injectImmediately)
+// every ~120 ms; "show" is idempotent, so extra tries do nothing.
+const bcRestoreLoops = new Map(); // tabId -> loop token
+
+async function bcOverlayPayload(record) {
+  return { state: record.state, status: record.status || "done", client: await bcClientForOverlay(record) };
+}
+
+async function bcRestoreWhileLoading(tabId) {
+  const token = {};
+  bcRestoreLoops.set(tabId, token);
+  const deadline = Date.now() + 15_000;
+  while (bcRestoreLoops.get(tabId) === token && Date.now() < deadline) {
+    const record = (await bcLoadTabs()).get(tabId);
+    if (!record) break;
+    await bcOverlay(tabId, "show", await bcOverlayPayload(record), { immediately: true });
+    const tab = await chrome.tabs.get(tabId).catch(() => null);
+    if (!tab || tab.status === "complete") break;
+    await bcSleep(120);
+  }
+  if (bcRestoreLoops.get(tabId) === token) bcRestoreLoops.delete(tabId);
+}
+
 if (chrome.tabs && chrome.tabs.onUpdated && chrome.tabs.onUpdated.addListener) {
   chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
-    if (changeInfo.status !== "complete") return;
+    if (changeInfo.status !== "loading" && changeInfo.status !== "complete") return;
     const tabs = await bcLoadTabs();
     const record = tabs.get(tabId);
     if (!record) return;
+    if (changeInfo.status === "loading") {
+      bcRestoreWhileLoading(tabId);
+      return;
+    }
+    bcRestoreLoops.delete(tabId);
     record.title = (tab && tab.title) || record.title;
     record.url = (tab && tab.url) || record.url;
     await bcSaveTabs();
-    await bcOverlay(tabId, "show", {
-      state: record.state,
-      status: record.status || "done",
-      client: await bcClientForOverlay(record),
-    });
+    await bcOverlay(tabId, "show", await bcOverlayPayload(record));
   });
 }
 if (chrome.tabs && chrome.tabs.onRemoved && chrome.tabs.onRemoved.addListener) {
@@ -2128,13 +2557,21 @@ function toolsmithOverlay(action, payload) {
     style.textContent =
       ":host{all:initial}" +
       "*{box-sizing:border-box;font-family:Inter,ui-sans-serif,system-ui,-apple-system,'Segoe UI',sans-serif}" +
-      ".frame{position:fixed;inset:0;width:100vw;height:100vh;overflow:visible}" +
+      // Fixed + inset:0 is the layout viewport, which excludes the page's
+      // scrollbars (100vw/100vh would run underneath them).
+      ".frame{position:fixed;inset:0;width:100%;height:100%;overflow:visible}" +
       ".frame .fill{fill:#0e0f11}" +
-      ".frame .line{fill:none;stroke:" + BLUE + ";stroke-width:1.6;filter:drop-shadow(0 0 3px rgba(74,158,255,.9)) drop-shadow(0 0 10px rgba(74,158,255,.55))}" +
-      ".frame .halo{fill:none;stroke:rgba(74,158,255,.22);stroke-width:14;filter:blur(8px)}" +
-      "[data-status=working] .frame .line,[data-status=working] .frame .halo{animation:glow 2.2s ease-in-out infinite}" +
-      "@keyframes glow{50%{opacity:.55}}" +
+      ".frame .line{fill:none;stroke:" + BLUE + ";stroke-width:3;filter:drop-shadow(0 0 2px rgba(74,158,255,1)) drop-shadow(0 0 6px rgba(74,158,255,.95)) drop-shadow(0 0 14px rgba(74,158,255,.6))}" +
+      ".frame .halo{fill:none;stroke:rgba(74,158,255,.34);stroke-width:26;filter:blur(14px);will-change:opacity}" +
+      "[data-status=working] .frame .line,[data-status=working] .frame .halo{animation:glow 2.6s ease-in-out infinite}" +
+      "@keyframes glow{50%{opacity:.8}}" +
       "[data-status=done] .frame .halo{opacity:.55}" +
+      // While working the blue light "breathes": a wide, soft layer fades
+      // in and out over the base glow, so the light seems to spread inward
+      // and recede. Only opacity animates (cheap on a full-screen layer).
+      ".frame .spread{fill:none;stroke:rgba(52,140,255,.5);stroke-width:40;filter:blur(14px);opacity:0;will-change:opacity;transition:opacity .6s ease}" +
+      "[data-status=working] .frame .spread{animation:spread 2.6s ease-in-out infinite}" +
+      "@keyframes spread{0%,100%{opacity:0}50%{opacity:1}}" +
       ".tab{position:fixed;top:0;left:50%;transform:translateX(-50%);height:38px;padding:5px 8px 0 8px;display:flex;align-items:center;gap:8px;" +
       "color:#f5f5f5;font-size:13px;line-height:18px;white-space:nowrap;pointer-events:auto;max-width:min(560px,calc(100vw - 120px))}" +
       ".avatar{width:22px;height:22px;flex:none;border-radius:50%;overflow:hidden;display:grid;place-items:center;font-size:11px;font-weight:700;color:#fff;" +
@@ -2162,7 +2599,7 @@ function toolsmithOverlay(action, payload) {
       ".userbar button:hover{background:#e5e5e5}" +
       "[data-mode=user] .frame,[data-mode=user] .tab,[data-mode=user] .cursor{display:none}" +
       "[data-mode=toolsmith] .userbar{display:none}" +
-      "@media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}";
+      "@media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}.frame .spread{display:none}}";
 
     var wrap = el("div", "wrap");
     var frame = document.createElementNS(SVG_NS, "svg");
@@ -2173,7 +2610,9 @@ function toolsmithOverlay(action, payload) {
     fill.setAttribute("class", "fill");
     var line = document.createElementNS(SVG_NS, "path");
     line.setAttribute("class", "line");
-    frame.append(halo, fill, line);
+    var spread = document.createElementNS(SVG_NS, "path");
+    spread.setAttribute("class", "spread");
+    frame.append(spread, halo, fill, line);
 
     var tab = el("div", "tab");
     var avatar = el("span", "avatar");
@@ -2200,10 +2639,20 @@ function toolsmithOverlay(action, payload) {
     root.append(style, wrap);
     (document.body || document.documentElement).appendChild(host);
 
+    // Visible area without the page's own scrollbars.
+    function viewSize() {
+      var de = document.documentElement;
+      var w = window.innerWidth, h = window.innerHeight;
+      if (de && de.clientWidth) w = Math.min(w, de.clientWidth);
+      if (de && de.clientHeight) h = Math.min(h, de.clientHeight);
+      return { w: w, h: h };
+    }
+
     var s = {
+      view: viewSize,
       host: host, wrap: wrap, tab: tab, avatar: avatar, name: name, status: status,
       cursor: cursor, tag: tag, hint: hint, giveBack: giveBack,
-      paths: { halo: halo, fill: fill, line: line },
+      paths: { spread: spread, halo: halo, fill: fill, line: line },
       mode: "toolsmith", work: "working", client: { name: "Toolsmith", icon: "" },
       x: Math.round(window.innerWidth / 2), y: Math.round(window.innerHeight * 0.75), hintTimer: 0,
     };
@@ -2211,7 +2660,8 @@ function toolsmithOverlay(action, payload) {
     // Frame outline with a notch hanging from the top edge that holds
     // the client tab: straight edges, rounded corners, concave "ears".
     s.draw = function () {
-      var W = window.innerWidth, H = window.innerHeight;
+      var view = s.view();
+      var W = view.w, H = view.h;
       var m = 5, r = 12, er = 12, nr = 13;
       var w = Math.min(s.tab.offsetWidth + 16, W - 2 * (m + r + er) - 8);
       var h = 38;
@@ -2231,10 +2681,17 @@ function toolsmithOverlay(action, payload) {
         " L " + (x2 + er) + " 0 Z";
       s.paths.line.setAttribute("d", d);
       s.paths.halo.setAttribute("d", d);
+      s.paths.spread.setAttribute("d", d);
       s.paths.fill.setAttribute("d", notch);
     };
     window.addEventListener("resize", s.draw);
-    if (typeof ResizeObserver === "function") new ResizeObserver(s.draw).observe(tab);
+    if (typeof ResizeObserver === "function") {
+      var observer = new ResizeObserver(s.draw);
+      observer.observe(tab);
+      // A scrollbar appearing or disappearing changes the root's client
+      // width without a window resize.
+      if (document.documentElement) observer.observe(document.documentElement);
+    }
 
     function insideOverlay(event) {
       var path = event.composedPath ? event.composedPath() : [];
@@ -2279,8 +2736,9 @@ function toolsmithOverlay(action, payload) {
         s.hint.classList.remove("on");
         return;
       }
-      var x = Math.min(event.clientX + 14, window.innerWidth - 180);
-      var y = Math.min(event.clientY + 16, window.innerHeight - 36);
+      var view = s.view();
+      var x = Math.min(event.clientX + 14, view.w - 180);
+      var y = Math.min(event.clientY + 16, view.h - 36);
       s.hint.style.transform = "translate(" + x + "px," + y + "px)";
       s.hint.classList.add("on");
       clearTimeout(s.hintTimer);

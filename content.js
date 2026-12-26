@@ -22,6 +22,14 @@ const READ_ONLY_TOOLS = new Set([
   "fs_find", "fs_grep", "read", "find", "grep", "glob",
   "ast_grep", "tunnel_list", "tunnel_status", "wait",
 ]);
+// Tools that run without asking by default: the read-only ones plus
+// harmless agent bookkeeping (same defaults as Toolsmith MCP).
+const AUTO_DEFAULT_TOOLS = new Set([
+  ...READ_ONLY_TOOLS, "todo", "context_notes",
+]);
+// Browser automation is allowed by default too (same as Toolsmith MCP):
+// the user sees every action and can take over a tab with one click.
+const isAutoDefaultTool = (name) => AUTO_DEFAULT_TOOLS.has(name) || String(name).startsWith("browser_");
 
 const RESULT_CHAR_CAP = 6000;
 
@@ -1410,7 +1418,7 @@ function effectivePermission(perms, serverId, name, legacy = false) {
   if (Object.hasOwn(tools, key)) return tools[key];
   const previous = Object.hasOwn(tools, name) ? tools[name] : null;
   if (previous && (legacy || previous === "deny")) return previous;
-  return READ_ONLY_TOOLS.has(name) ? "auto" : "ask";
+  return isAutoDefaultTool(name) ? "auto" : "ask";
 }
 
 async function rememberToolApproval(chat, approvalKey) {

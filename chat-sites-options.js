@@ -1,4 +1,6 @@
 const chatSiteForm = document.getElementById("chatSiteForm");
+const chatSiteDialog = document.getElementById("chatSiteDialog");
+const chatSiteFormState = document.getElementById("chatSiteFormState");
 const chatSiteList = document.getElementById("chatSiteList");
 const chatSiteFeedback = document.getElementById("chatSiteFeedback");
 const addChatSite = document.getElementById("addChatSite");
@@ -14,7 +16,14 @@ async function getCustomChatSites() {
   return customChatSites.map(updateChatSitePreset);
 }
 
+// Errors while the modal is open show inside it; everything else
+// lands in the page notice.
 function chatSiteMessage(text, error = false) {
+  if (error && chatSiteDialog.open) {
+    chatSiteFormState.textContent = text;
+    return;
+  }
+  chatSiteFormState.textContent = "";
   chatSiteFeedback.textContent = text;
   chatSiteFeedback.toggleAttribute("data-error", error);
 }
@@ -33,14 +42,19 @@ function showChatSiteForm(site, trigger) {
   siteSelectors.open = true;
   document.getElementById("chatSiteFormTitle").textContent = site?.id ? "Ubah situs" : "Tambah situs";
   chatSiteMessage("");
-  chatSiteForm.hidden = false;
+  if (!chatSiteDialog.open) chatSiteDialog.showModal();
   (site?.id ? chatSiteForm.elements.siteName : chatSiteForm.elements.origin).focus();
 }
 
 function hideChatSiteForm() {
-  chatSiteForm.hidden = true;
-  (editingChatSite?.isConnected ? editingChatSite : addChatSite).focus();
+  if (chatSiteDialog.open) chatSiteDialog.close();
 }
+
+chatSiteDialog.addEventListener("close", () => {
+  chatSiteForm.dataset.id = "";
+  chatSiteFormState.textContent = "";
+  (editingChatSite?.isConnected ? editingChatSite : addChatSite).focus();
+});
 
 addChatSite.addEventListener("click", () => showChatSiteForm(null, addChatSite));
 addDeepSeek.addEventListener("click", async () => {
@@ -195,22 +209,26 @@ async function renderChatSites() {
   for (const site of sites) {
     const row = document.createElement("li");
     row.className = "server-item";
+    const avatar = document.createElement("span");
+    avatar.className = "avatar";
+    avatar.textContent = (site.name || "?").trim().charAt(0).toUpperCase();
     const main = document.createElement("div");
     main.className = "server-main";
-    const name = document.createElement("div");
+    const titleRow = document.createElement("div");
+    titleRow.className = "server-title";
+    const name = document.createElement("span");
     name.className = "server-name";
     name.textContent = site.name;
+    titleRow.append(name);
     const address = document.createElement("div");
     address.className = "server-sub mono";
     address.textContent = site.origin;
-    main.append(name, address);
+    main.append(titleRow, address);
 
     const actions = document.createElement("div");
     actions.className = "server-actions";
-    const open = document.createElement("button");
+    const open = iconButton("external", `Buka ${site.name}`, { text: "Buka", className: "secondary small" });
     open.id = `open-${site.id}`;
-    open.className = "secondary";
-    open.textContent = "Buka situs";
     open.addEventListener("click", async () => {
       open.disabled = true;
       try {
@@ -224,12 +242,9 @@ async function renderChatSites() {
         open.disabled = false;
       }
     });
-    const edit = document.createElement("button");
-    edit.textContent = "Ubah";
+    const edit = iconButton("pencil", `Ubah ${site.name}`);
     edit.addEventListener("click", () => showChatSiteForm(site, edit));
-    const remove = document.createElement("button");
-    remove.className = "danger";
-    remove.textContent = "Hapus";
+    const remove = iconButton("trash", `Hapus ${site.name}`, { className: "danger" });
     remove.addEventListener("click", async () => {
       if (!await confirmRemoval(
         "Hapus situs chat?",
@@ -248,7 +263,7 @@ async function renderChatSites() {
           customChatSites: customChatSites.filter(({ id }) => id !== site.id),
           armedChats: Object.fromEntries(Object.entries(armedChats).filter(([, record]) => record.siteId !== site.id)),
         });
-        if (chatSiteForm.dataset.id === site.id) chatSiteForm.hidden = true;
+        if (chatSiteForm.dataset.id === site.id) hideChatSiteForm();
         unregistered = false;
         await renderChatSites();
         addChatSite.focus();
@@ -261,7 +276,7 @@ async function renderChatSites() {
       }
     });
     actions.append(open, edit, remove);
-    row.append(main, actions);
+    row.append(avatar, main, actions);
     chatSiteList.append(row);
   }
 }

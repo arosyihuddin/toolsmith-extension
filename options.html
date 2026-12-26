@@ -7,170 +7,333 @@
   <link rel="stylesheet" href="theme.css">
   <link rel="stylesheet" href="ui.css">
 </head>
-<body class="toolsmith-ui">
-  <header class="settings-header">
-    <div class="settings-header-inner">
-      <div class="brand"><img src="logo.svg" width="32" height="32" alt=""> Toolsmith</div>
-      <span class="settings-label">Pengaturan</span>
-    </div>
-  </header>
+<body class="toolsmith-ui app">
+  <div class="app-shell">
+    <aside class="sidebar">
+      <div class="sidebar-brand">
+        <img src="logo.svg" width="28" height="28" alt="">
+        <div class="sidebar-brand-text">
+          <strong>Toolsmith</strong>
+          <span>Extension</span>
+        </div>
+      </div>
 
-  <div class="settings-shell">
-    <nav class="tabs" aria-label="Pengaturan">
-      <button class="tab active" id="tabBtnTools" aria-controls="tabTools" aria-current="page" type="button">Server</button>
-      <button class="tab" id="tabBtnPerms" aria-controls="tabPerms" type="button">Izin tool</button>
-      <button class="tab" id="tabBtnSites" aria-controls="tabSites" type="button">Situs chat</button>
-      <button class="tab" id="tabBtnChats" aria-controls="tabChats" type="button">Chat aktif<span class="tab-count" id="armedCount" hidden></span></button>
-    </nav>
+      <nav class="tabs" aria-label="Pengaturan">
+        <button class="tab active" id="tabBtnTools" aria-controls="tabTools" aria-current="page" type="button">
+          <i data-icon="server"></i><span class="tab-label">Server</span><span class="tab-count" id="serverCount" hidden></span>
+        </button>
+        <button class="tab" id="tabBtnPerms" aria-controls="tabPerms" type="button">
+          <i data-icon="shield"></i><span class="tab-label">Izin tool</span>
+        </button>
+        <button class="tab" id="tabBtnSites" aria-controls="tabSites" type="button">
+          <i data-icon="globe"></i><span class="tab-label">Situs chat</span>
+        </button>
+        <button class="tab" id="tabBtnChats" aria-controls="tabChats" type="button">
+          <i data-icon="message"></i><span class="tab-label">Chat aktif</span><span class="tab-count" id="armedCount" hidden></span>
+        </button>
+        <button class="tab" id="tabBtnActivity" aria-controls="tabActivity" type="button">
+          <i data-icon="activity"></i><span class="tab-label">Aktivitas browser</span><span class="tab-count" id="controlledCount" hidden></span>
+        </button>
+      </nav>
 
-    <main class="settings-main">
-      <section id="tabTools" aria-labelledby="serversTitle">
-        <div class="page-heading">
+      <div class="sidebar-footer">
+        <span class="sidebar-status" id="sidebarStatus"><span class="dot"></span><span id="sidebarStatusText">Memeriksa server…</span></span>
+        <span class="sidebar-version" id="version"></span>
+      </div>
+    </aside>
+
+    <main class="main">
+      <!-- ============ Server ============ -->
+      <section class="page" id="tabTools" aria-labelledby="serversTitle">
+        <header class="page-header">
           <div>
             <h1 id="serversTitle">Server MCP</h1>
-            <p class="meta">Sebut <code>@nama-server</code> di chat untuk memilih koneksi.</p>
+            <p class="page-desc">Sebut <code>@nama-server</code> di chat untuk memilih koneksi.</p>
           </div>
-          <button class="primary" id="addServer" type="button">Tambah server</button>
-        </div>
+          <button class="primary" id="addServer" type="button"><i data-icon="plus" data-size="14"></i>Tambah server</button>
+        </header>
 
-        <form id="serverForm" class="panel form-panel" method="post" aria-labelledby="formTitle" hidden>
-          <h2 id="formTitle">Tambah server</h2>
-          <div class="form-fields">
-            <label class="field">URL server
-              <input id="serverUrl" name="serverUrl" type="url" placeholder="https://example.com/mcp" required>
-            </label>
-            <label class="field"><span>Nama server <small>(opsional)</small></span>
-              <input id="serverLabel" name="serverLabel" type="text" placeholder="PC Rumah">
-            </label>
-          </div>
-
-          <fieldset class="method-fieldset">
-            <legend>Autentikasi</legend>
-            <div class="methods">
-              <label class="method">
-                <input type="radio" name="authMethod" value="oauth" checked>
-                <span>OAuth <span class="hint">Masuk melalui halaman server.</span></span>
-              </label>
-              <label class="method">
-                <input type="radio" name="authMethod" value="bearer">
-                <span>Bearer token <span class="hint">Gunakan token API server.</span></span>
-              </label>
+        <div class="page-body">
+          <div class="panel">
+            <div class="panel-header">
+              <h2>Koneksi</h2>
+              <span class="badge" id="serverSummary" hidden></span>
             </div>
-          </fieldset>
-
-          <div id="bearerBox" hidden>
-            <label class="field">Token API
-              <input id="token" name="token" type="password">
-            </label>
+            <ul class="item-list" id="serverList" aria-label="Daftar server" hidden></ul>
+            <div class="empty" id="serverEmpty" hidden>
+              <span class="empty-icon"><i data-icon="server" data-size="20"></i></span>
+              <h2>Belum ada server</h2>
+              <p class="meta">Tambahkan endpoint MCP Toolsmith agar chat bisa memakai tool di mesinmu.</p>
+              <button class="primary" id="addServerEmpty" type="button"><i data-icon="plus" data-size="14"></i>Tambah server</button>
+            </div>
           </div>
 
-          <div class="form-actions">
-            <button class="primary" id="saveServer" type="submit">Simpan server</button>
-            <button id="cancelEdit" type="button">Batal</button>
-          </div>
-          <p id="formState" class="meta" role="status"></p>
-        </form>
-
-        <div class="panel">
-          <ul class="item-list" id="serverList" aria-label="Daftar server" hidden></ul>
-          <div class="empty" id="serverEmpty" hidden>
-            <h2>Belum ada server</h2>
-            <p class="meta">Tambahkan alamat endpoint MCP untuk menghubungkan Toolsmith.</p>
+          <div class="panel browser-panel">
+            <div class="panel-header">
+              <div class="panel-title">
+                <span class="panel-icon"><i data-icon="pointer"></i></span>
+                <div>
+                  <h2>Kontrol browser</h2>
+                  <p class="meta">Server bisa membuka tab, membaca halaman, mengklik, mengetik, dan mengambil screenshot.</p>
+                </div>
+              </div>
+              <span class="browser-status" id="browserStatus" role="status">Nonaktif</span>
+            </div>
+            <div class="setting-row">
+              <div class="setting-text">
+                <span class="setting-label" id="browserToggleLabel">Izinkan kendali browser</span>
+                <span class="meta">Mati secara bawaan. Nilai kata sandi tidak pernah ikut terkirim.</span>
+              </div>
+              <label class="switch"><input type="checkbox" id="browserToggle" aria-labelledby="browserToggleLabel"></label>
+            </div>
+            <div class="setting-row">
+              <div class="setting-text">
+                <span class="setting-label" id="browserGroupLabel">Kelompokkan tab baru</span>
+                <span class="meta">Tab yang dibuka server masuk ke grup tab <strong>Toolsmith</strong>. Tab lain tetap bisa dipakai.</span>
+              </div>
+              <label class="switch"><input type="checkbox" id="browserGroupToggle" aria-labelledby="browserGroupLabel" checked></label>
+            </div>
+            <div class="setting-row">
+              <div class="setting-text">
+                <label class="setting-label" for="browserServer">Server pengendali</label>
+                <span class="meta">Hanya satu server yang bisa mengendalikan browser ini.</span>
+              </div>
+              <select id="browserServer" class="setting-control"></select>
+            </div>
+            <div class="notice notice-action" id="browserGrant" hidden>
+              <span>Izin screenshot belum diberikan. Chrome butuh izin akses ke semua situs untuk mengambil screenshot.</span>
+              <button class="secondary small" id="browserGrantButton" type="button">Berikan izin</button>
+            </div>
+            <p class="notice" id="browserHint" role="status"></p>
           </div>
         </div>
       </section>
 
-      <section id="tabPerms" aria-labelledby="permissionsTitle" hidden>
-        <div class="page-heading">
+      <!-- ============ Permissions ============ -->
+      <section class="page" id="tabPerms" aria-labelledby="permissionsTitle" hidden>
+        <header class="page-header">
           <div>
             <h1 id="permissionsTitle">Izin tool</h1>
-            <p class="meta">Atur apakah setiap tool berjalan otomatis, meminta konfirmasi, atau ditolak.</p>
+            <p class="page-desc">Atur apa yang terjadi saat model memanggil sebuah tool.</p>
           </div>
+        </header>
+        <div class="page-body">
+          <div class="legend">
+            <span><span class="legend-chip auto">Otomatis</span>langsung dijalankan</span>
+            <span><span class="legend-chip ask">Tanya</span>minta persetujuan di chat</span>
+            <span><span class="legend-chip deny">Tolak</span>tidak ditawarkan ke model</span>
+          </div>
+          <div class="toolbar" id="toolServer"></div>
+          <div id="toolList" aria-live="polite"></div>
         </div>
-        <div id="toolServer"></div>
-        <div id="toolList" aria-live="polite"></div>
       </section>
 
-      <section id="tabSites" aria-labelledby="sitesTitle" hidden>
-        <div class="page-heading">
+      <!-- ============ Chat sites ============ -->
+      <section class="page" id="tabSites" aria-labelledby="sitesTitle" hidden>
+        <header class="page-header">
           <div>
             <h1 id="sitesTitle">Situs chat</h1>
-            <p class="meta">Gemini, Meta AI, dan Ptero sudah tersedia.</p>
+            <p class="page-desc">Tempat tombol Toolsmith muncul di samping kotak pesan.</p>
           </div>
-          <div class="site-actions">
-            <button class="secondary" id="addDeepSeek" type="button">Tambah DeepSeek</button>
-            <button class="secondary" id="addArena" type="button">Tambah Arena</button>
-            <button class="primary" id="addChatSite" type="button">Tambah situs</button>
+          <button class="primary" id="addChatSite" type="button"><i data-icon="plus" data-size="14"></i>Tambah situs</button>
+        </header>
+        <div class="page-body">
+          <p id="chatSiteFeedback" class="notice site-feedback" role="status"></p>
+
+          <div class="panel">
+            <div class="panel-header"><h2>Bawaan</h2><span class="badge">3 situs</span></div>
+            <ul class="item-list" aria-label="Situs bawaan">
+              <li class="server-item">
+                <span class="avatar">G</span>
+                <div class="server-main"><div class="server-title"><span class="server-name">Google Gemini</span></div><div class="server-sub mono">gemini.google.com</div></div>
+                <span class="badge">Bawaan</span>
+              </li>
+              <li class="server-item">
+                <span class="avatar">M</span>
+                <div class="server-main"><div class="server-title"><span class="server-name">Meta AI</span></div><div class="server-sub mono">meta.ai</div></div>
+                <span class="badge">Bawaan</span>
+              </li>
+              <li class="server-item">
+                <span class="avatar">P</span>
+                <div class="server-main"><div class="server-title"><span class="server-name">Ptero</span></div><div class="server-sub mono">ptero.pro</div></div>
+                <span class="badge">Bawaan</span>
+              </li>
+            </ul>
           </div>
-        </div>
-        <form id="chatSiteForm" class="panel form-panel" method="post" aria-labelledby="chatSiteFormTitle" hidden>
-          <h2 id="chatSiteFormTitle">Tambah situs</h2>
-          <div class="form-fields">
-            <label class="field">URL situs
-              <input name="origin" type="url" placeholder="https://chat.example.com" required>
-            </label>
-            <label class="field"><span>Nama situs <small>(opsional)</small></span>
-              <input name="siteName" type="text" placeholder="Nama chat">
-            </label>
-          </div>
-          <details class="site-selectors">
-            <summary>Selector CSS</summary>
-            <p class="meta">Pakai Inspect di halaman chat untuk menemukan selector kotak pesan, tombol kirim, dan balasan asisten.</p>
-            <div class="form-fields">
-              <label class="field">Kotak pesan
-                <input name="editor" type="text" placeholder="#chat-input" spellcheck="false" required>
-              </label>
-              <label class="field">Tombol kirim
-                <input name="send" type="text" placeholder="button[data-send]" spellcheck="false" required>
-              </label>
-              <label class="field">Balasan asisten
-                <input name="response" type="text" placeholder="[data-role='assistant']" spellcheck="false" required>
-              </label>
-              <label class="field"><span>Tombol berhenti <small>(opsional)</small></span>
-                <input name="stop" type="text" placeholder="button[data-stop]" spellcheck="false">
-              </label>
-              <div class="field">
-                <label for="chatSiteToolbar">Posisi tombol Toolsmith <small>(opsional)</small></label>
-                <input id="chatSiteToolbar" name="toolbar" type="text" placeholder="Otomatis" spellcheck="false" aria-describedby="chatSiteToolbarHint">
-                <small id="chatSiteToolbarHint">Isi selector wadah tombol. Jika kosong, Toolsmith memilih posisi di sekitar kotak pesan.</small>
+
+          <div class="panel">
+            <div class="panel-header">
+              <h2>Situs tambahan</h2>
+              <div class="site-actions">
+                <button class="secondary small" id="addDeepSeek" type="button"><i data-icon="sparkles" data-size="14"></i>DeepSeek</button>
+                <button class="secondary small" id="addArena" type="button"><i data-icon="sparkles" data-size="14"></i>Arena</button>
               </div>
             </div>
-            <button id="resetDeepSeekSelectors" type="button" hidden>Pakai preset DeepSeek</button>
-            <button id="resetArenaSelectors" type="button" hidden>Pakai preset Arena</button>
-          </details>
-          <div class="form-actions">
-            <button class="primary" type="submit">Simpan situs</button>
-            <button id="cancelChatSite" type="button">Batal</button>
-          </div>
-        </form>
-        <p id="chatSiteFeedback" class="meta site-feedback" role="status"></p>
-        <div class="panel">
-          <ul id="chatSiteList" class="item-list" aria-label="Situs tambahan" hidden></ul>
-          <div id="chatSiteEmpty" class="empty" hidden>
-            <h2>Belum ada situs tambahan</h2>
-            <p class="meta">Tambahkan Arena, DeepSeek, atau situs chat lain.</p>
+            <ul id="chatSiteList" class="item-list" aria-label="Situs tambahan" hidden></ul>
+            <div id="chatSiteEmpty" class="empty" hidden>
+              <span class="empty-icon"><i data-icon="globe" data-size="20"></i></span>
+              <h2>Belum ada situs tambahan</h2>
+              <p class="meta">Pasang preset DeepSeek atau Arena di atas, atau tambahkan situs chat lain dengan selector CSS-nya.</p>
+            </div>
           </div>
         </div>
       </section>
 
-      <section id="tabChats" aria-labelledby="chatsTitle" hidden>
-        <div class="page-heading">
+      <!-- ============ Armed chats ============ -->
+      <section class="page" id="tabChats" aria-labelledby="chatsTitle" hidden>
+        <header class="page-header">
           <div>
             <h1 id="chatsTitle">Chat aktif</h1>
-            <p class="meta">Buka chat atau matikan Toolsmith untuk chat tersebut.</p>
+            <p class="page-desc">Chat yang sedang memakai Toolsmith. Matikan untuk melepasnya.</p>
+          </div>
+        </header>
+        <div class="page-body">
+          <div class="panel">
+            <ul class="item-list" id="armedList" aria-label="Daftar chat aktif" hidden></ul>
+            <div class="empty" id="armedEmpty" hidden>
+              <span class="empty-icon"><i data-icon="message" data-size="20"></i></span>
+              <h2>Belum ada chat aktif</h2>
+              <p class="meta">Klik tombol <strong>Toolsmith</strong> di kotak pesan chat yang didukung untuk menyalakannya.</p>
+            </div>
           </div>
         </div>
-        <div class="panel">
-          <ul class="item-list" id="armedList" aria-label="Daftar chat aktif" hidden></ul>
-          <div class="empty" id="armedEmpty" hidden>
-            <h2>Belum ada chat aktif</h2>
-            <p class="meta">Nyalakan Toolsmith dari kotak pesan di chat yang didukung.</p>
+      </section>
+      <!-- ============ Browser activity ============ -->
+      <section class="page" id="tabActivity" aria-labelledby="activityTitle" hidden>
+        <header class="page-header">
+          <div>
+            <h1 id="activityTitle">Aktivitas browser</h1>
+            <p class="page-desc">Semua yang dilakukan server di browser ini. Klik halaman yang sedang dikendalikan untuk mengambil alih.</p>
+          </div>
+          <button class="secondary" id="clearActivity" type="button"><i data-icon="trash" data-size="14"></i>Hapus riwayat</button>
+        </header>
+        <div class="page-body">
+          <div class="panel">
+            <div class="panel-header"><h2>Tab yang dikendalikan</h2><span class="badge" id="controlledSummary">0 tab</span></div>
+            <ul class="item-list" id="controlledList" aria-label="Tab yang dikendalikan" hidden></ul>
+            <div class="empty compact" id="controlledEmpty">
+              <p class="meta">Belum ada tab yang dikendalikan server.</p>
+            </div>
+          </div>
+          <div class="panel">
+            <div class="panel-header"><h2>Riwayat</h2><span class="badge" id="activitySummary">0</span></div>
+            <ol class="item-list activity-list" id="activityList" aria-label="Riwayat aktivitas" hidden></ol>
+            <div class="empty" id="activityEmpty">
+              <span class="empty-icon"><i data-icon="activity" data-size="20"></i></span>
+              <h2>Belum ada aktivitas</h2>
+              <p class="meta">Saat server membuka tab, membaca, mengklik, atau mengetik, semuanya tercatat di sini.</p>
+            </div>
           </div>
         </div>
       </section>
     </main>
   </div>
 
+  <!-- ============ Server modal ============ -->
+  <dialog class="ts-dialog modal" id="serverDialog" aria-labelledby="formTitle">
+    <form id="serverForm" method="post">
+      <header class="modal-header">
+        <div>
+          <h2 class="ts-dialog-title" id="formTitle">Tambah server</h2>
+          <p class="ts-dialog-message">Hubungkan endpoint MCP Toolsmith milikmu.</p>
+        </div>
+        <button class="icon-button" type="button" data-close aria-label="Tutup" title="Tutup"><i data-icon="x"></i></button>
+      </header>
+      <div class="modal-body">
+        <label class="field">URL server
+          <input id="serverUrl" name="serverUrl" type="url" placeholder="https://example.com/mcp" autocomplete="url" required>
+          <small>Contoh: <code>http://localhost:48766/mcp</code></small>
+        </label>
+        <label class="field"><span>Nama server <small>(opsional)</small></span>
+          <input id="serverLabel" name="serverLabel" type="text" placeholder="PC Rumah">
+          <small>Dipakai sebagai alias, mis. <code>@pc-rumah</code>.</small>
+        </label>
+
+        <fieldset class="method-fieldset">
+          <legend>Autentikasi</legend>
+          <div class="methods">
+            <label class="method">
+              <input type="radio" name="authMethod" value="oauth" checked>
+              <span class="method-icon"><i data-icon="lock"></i></span>
+              <span>OAuth <span class="badge accent">Disarankan</span><span class="hint">Login lewat halaman server.</span></span>
+            </label>
+            <label class="method">
+              <input type="radio" name="authMethod" value="bearer">
+              <span class="method-icon"><i data-icon="key"></i></span>
+              <span>Bearer token<span class="hint">Tempel token API server.</span></span>
+            </label>
+          </div>
+        </fieldset>
+
+        <div id="bearerBox" hidden>
+          <label class="field">Token API
+            <input id="token" name="token" type="password" autocomplete="off">
+          </label>
+        </div>
+        <p id="formState" class="form-error" role="status"></p>
+      </div>
+      <footer class="ts-dialog-actions">
+        <button class="ts-dialog-button" id="cancelEdit" type="button">Batal</button>
+        <button class="ts-dialog-button" data-action="primary" id="saveServer" type="submit">Simpan server</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <!-- ============ Chat site modal ============ -->
+  <dialog class="ts-dialog modal modal-wide" id="chatSiteDialog" aria-labelledby="chatSiteFormTitle">
+    <form id="chatSiteForm" method="post">
+      <header class="modal-header">
+        <div>
+          <h2 class="ts-dialog-title" id="chatSiteFormTitle">Tambah situs</h2>
+          <p class="ts-dialog-message">Pakai Inspect di halaman chat untuk menemukan selector-nya.</p>
+        </div>
+        <button class="icon-button" type="button" data-close aria-label="Tutup" title="Tutup"><i data-icon="x"></i></button>
+      </header>
+      <div class="modal-body">
+        <div class="form-fields">
+          <label class="field">URL situs
+            <input name="origin" type="url" placeholder="https://chat.example.com" required>
+          </label>
+          <label class="field"><span>Nama situs <small>(opsional)</small></span>
+            <input name="siteName" type="text" placeholder="Nama chat">
+          </label>
+        </div>
+        <details class="site-selectors">
+          <summary>Selector CSS</summary>
+          <div class="form-fields">
+            <label class="field">Kotak pesan
+              <input name="editor" type="text" placeholder="#chat-input" spellcheck="false" required>
+            </label>
+            <label class="field">Tombol kirim
+              <input name="send" type="text" placeholder="button[data-send]" spellcheck="false" required>
+            </label>
+            <label class="field">Balasan asisten
+              <input name="response" type="text" placeholder="[data-role='assistant']" spellcheck="false" required>
+            </label>
+            <label class="field"><span>Tombol berhenti <small>(opsional)</small></span>
+              <input name="stop" type="text" placeholder="button[data-stop]" spellcheck="false">
+            </label>
+            <div class="field field-full">
+              <label for="chatSiteToolbar">Posisi tombol Toolsmith <small>(opsional)</small></label>
+              <input id="chatSiteToolbar" name="toolbar" type="text" placeholder="Otomatis" spellcheck="false" aria-describedby="chatSiteToolbarHint">
+              <small id="chatSiteToolbarHint">Selector wadah tombol. Kosongkan agar Toolsmith memilih posisi sendiri.</small>
+            </div>
+          </div>
+          <div class="preset-reset">
+            <button class="secondary small" id="resetDeepSeekSelectors" type="button" hidden><i data-icon="refresh" data-size="14"></i>Pakai preset DeepSeek</button>
+            <button class="secondary small" id="resetArenaSelectors" type="button" hidden><i data-icon="refresh" data-size="14"></i>Pakai preset Arena</button>
+          </div>
+        </details>
+        <p id="chatSiteFormState" class="form-error" role="status"></p>
+      </div>
+      <footer class="ts-dialog-actions">
+        <button class="ts-dialog-button" id="cancelChatSite" type="button">Batal</button>
+        <button class="ts-dialog-button" data-action="primary" type="submit">Simpan situs</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <!-- ============ Confirm modal ============ -->
   <dialog class="ts-dialog" id="removeDialog" aria-labelledby="removeTitle" aria-describedby="removeMessage">
     <div class="ts-dialog-body">
       <h1 class="ts-dialog-title" id="removeTitle"></h1>
@@ -182,6 +345,8 @@
     </form>
   </dialog>
 
+  <script src="icons.js"></script>
+  <script src="dropdown.js"></script>
   <script src="server-aliases.js"></script>
   <script src="chat-sites.js"></script>
   <script src="chat-sites-options.js"></script>

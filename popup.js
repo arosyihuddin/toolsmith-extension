@@ -36,15 +36,18 @@ async function migrateLegacy() {
 async function render() {
   const servers = addServerAliases(await getServers());
   if (!servers.length) {
-    stateEl.textContent = "Belum ada server.";
-    hintEl.textContent = "Tambahkan endpoint MCP dari Pengaturan.";
-    hintEl.hidden = false;
+    stateEl.textContent = "Kosong";
+    listEl.hidden = true;
+    document.getElementById("popupEmpty").hidden = false;
     return;
   }
 
   const probes = servers.map(async (server) => {
     const row = document.createElement("li");
     row.className = "srv-row";
+    const avatar = document.createElement("span");
+    avatar.className = "avatar";
+    avatar.textContent = (server.label || hostOf(server.url) || "?").trim().charAt(0).toUpperCase();
     const top = document.createElement("div");
     top.className = "srv-top";
     const title = document.createElement("span");
@@ -57,7 +60,7 @@ async function render() {
     info.className = "srv-info";
     info.textContent = "Memeriksa…";
     top.append(title, alias);
-    row.append(top, info);
+    row.append(avatar, top, info);
     listEl.append(row);
 
     const status = await send({ type: "toolsmith:status", serverId: server.id });
@@ -67,16 +70,106 @@ async function render() {
     return connected;
   });
   const connected = (await Promise.all(probes)).filter(Boolean).length;
-  stateEl.textContent = `${connected} dari ${servers.length} server terhubung`;
+  stateEl.textContent = `${connected}/${servers.length} terhubung`;
+  stateEl.className = "badge" + (connected === servers.length ? " success" : connected ? " warning" : " danger");
   hintEl.textContent = connected ? "Sebut @nama-server di chat untuk memilih koneksi." : "Periksa URL atau autentikasi server di Pengaturan.";
   hintEl.hidden = false;
 }
 
-document.getElementById("options").addEventListener("click", () => {
-  chrome.runtime.openOptionsPage();
+for (const id of ["options", "optionsHeader"]) {
+  document.getElementById(id).addEventListener("click", () => chrome.runtime.openOptionsPage());
+}
+document.getElementById("addFirst").addEventListener("click", () => {
+  chrome.tabs.create({ url: chrome.runtime.getURL("options.html#add-server") });
+  window.close();
 });
 
 (async () => {
   await migrateLegacy();
   await render();
 })();
+
+// ----------------------------------------------------------------
+// Browser control toggle. State lives in chrome.storage.local
+// ("browserControl" config, "browserControlStatus" from background).
+
+const browserToggleEl = document.getElementById("browserToggle");
+const browserStatusEl = document.getElementById("browserStatus");
+
+function browserStatusLabel(status, config) {
+  if (!config || !config.enabled) return ["Nonaktif", ""];
+  switch (status && status.state) {
+    case "connected":
+      return ["Terhubung", "ok"];
+    case "auth_error":
+      return ["Gagal autentikasi", "bad"];
+    case "error":
+      return ["Gagal terhubung", "bad"];
+    default:
+      return ["Menghubungkan…", "warn"];
+  }
+}
+
+async function renderBrowserControl() {
+  const stored = await chrome.storage.local.get({
+    browserControl: { enabled: false },
+    browserControlStatus: null,
+  });
+  const config = stored.browserControl || { enabled: false };
+  browserToggleEl.checked = Boolean(config.enabled);
+  const [label, cls] = browserStatusLabel(stored.browserControlStatus, config);
+  browserStatusEl.textContent = label;
+  browserStatusEl.className = "browser-status" + (cls ? " " + cls : "");
+  browserStatusEl.title = (stored.browserControlStatus && stored.browserControlStatus.detail) || "";
+}
+
+browserToggleEl.addEventListener("change", async () => {
+  const enabled = browserToggleEl.checked;
+  if (enabled) {
+    // Snapshots need host access on every site, and Chrome only lets
+    // captureVisibleTab run with <all_urls> (http/https patterns are not
+    // enough). Request it here so it comes from the click gesture.
+    const granted = await chrome.permissions
+      .request({ origins: ["<all_urls>"] })
+      .catch(() => false);
+    if (!granted) {
+      browserToggleEl.checked = false;
+      browserStatusEl.textContent = "Izin akses situs ditolak";
+      browserStatusEl.className = "browser-status bad";
+      return;
+    }
+  }
+  const { browserControl } = await chrome.storage.local.get({ browserControl: {} });
+  await chrome.storage.local.set({
+    browserControl: { ...(browserControl || {}), enabled },
+  });
+  await renderBrowserControl();
+});
+
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area === "local" && (changes.browserControl || changes.browserControlStatus)) {
+    renderBrowserControl();
+  }
+});
+
+renderBrowserControl();
+
+// Last browser-control action, so the user sees at a glance what
+// the server did most recently.
+async function renderLastActivity() {
+  const el = document.getElementById("lastActivity");
+  const { browserActivity } = await chrome.storage.local.get({ browserActivity: [] });
+  const last = Array.isArray(browserActivity) ? browserActivity[0] : null;
+  el.hidden = !last;
+  if (!last) return;
+  const seconds = Math.round((Date.now() - last.at) / 1000);
+  const when = seconds < 45 ? "baru saja" : seconds < 3600 ? `${Math.round(seconds / 60)} mnt lalu` : `${Math.round(seconds / 3600)} jam lalu`;
+  const strong = document.createElement("strong");
+  strong.textContent = last.label || last.method;
+  el.replaceChildren("Terakhir: ", strong, ` · ${last.title || last.url || ""} · ${when}`.replace(" ·  · ", " · "));
+  el.title = last.url || "";
+}
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area === "local" && changes.browserActivity) renderLastActivity();
+});
+renderLastActivity();

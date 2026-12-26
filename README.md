@@ -130,6 +130,35 @@ Session approvals can be reviewed and revoked per chat in the
 Auto-loops are capped at 5 consecutive tool rounds; any message you
 type yourself resets the budget.
 
+## Browser control
+
+Browser control is **off by default**. When you turn it on (popup
+toggle, or **Pengaturan → Server → Kontrol browser**), the extension
+keeps a WebSocket to your chosen MCP server (`/browser/ws`) so the
+server's browser tools can drive this browser: list/open/close/select
+tabs, navigate, read a compact aria-style snapshot of the page (with
+`[ref=eN]` markers on interactive elements), click and type by ref,
+press keys, and take screenshots. Enabling it asks Chrome for access
+to all sites (`https://*/*` + `http://*/*`), which page snapshots and
+screenshots need. Password values are never included in snapshots.
+Turn the toggle off at any time to disconnect immediately.
+
+While the server works in the browser:
+
+- Tabs it opens join a **Toolsmith** tab group (turn off with
+  **Kelompokkan tab baru**). It can still use any other tab.
+- Every tab it touches gets a glowing frame, a status pill, and an
+  animated **Toolsmith** cursor that glides to each click or field.
+- Move your own mouse over such a tab to see **Klik untuk
+  mengendalikan**. Clicking takes the tab over: your click does not
+  reach the page, and the server can no longer navigate, click,
+  type, press keys, or close that tab (it may still read it) until
+  you press **Kembalikan ke Toolsmith** in the pill.
+- Every action is logged in **Pengaturan → Aktivitas browser**,
+  including which server opened which tab. Typed text is never
+  logged, only its length. The frame and cursor are hidden while a
+  screenshot is taken.
+
 ## Layout
 
 - `background.js` - minimal MCP client (Streamable HTTP, session
@@ -139,8 +168,14 @@ type yourself resets the budget.
   machinery: toggle injection, setup prompt,
   response watching, tool-call parsing, permissions, approval card,
   result injection, per-message mode reminder.
+- `browser-control.js` - opt-in browser control: WebSocket client
+  plus the in-page snapshot/click/type agent, loaded by
+  `background.js`.
 - `popup.*` / `options.*` - connection status, server settings, tool
   permissions, and the armed-chat list.
+- `theme.css` / `ui.css` / `icons.js` / `dropdown.js` - shared look
+  matching Toolsmith Console: design tokens, options/popup layout,
+  the icon set, and the console-style dropdown.
 
 ## Known limits
 

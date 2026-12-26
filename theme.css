@@ -1,85 +1,142 @@
+/*
+ * Toolsmith extension theme — mirrors Toolsmith Console's design tokens
+ * (toolsmith-console/src/lib/styles/tokens.css + DESIGN.md):
+ * quiet monochrome surfaces, hairline borders, indigo accent, semantic
+ * status colours only where they carry meaning.
+ *
+ * Tokens are RGB triplets (like the console) so tinted backgrounds can be
+ * written as rgb(var(--c-success) / .1). The older --ts-* names are kept as
+ * aliases because content.css and injected markup use them.
+ *
+ * Scoped with :where() so these never leak into the host chat page.
+ */
 :where(.toolsmith-ui, .toolsmith-toggle, .ts-dialog) {
-  color-scheme: light dark;
-  --ts-canvas: #f5f2eb;
-  --ts-surface: #fffdf8;
-  --ts-inset: #eee9df;
-  --ts-line: #ded7cb;
-  --ts-control: #8a7d6e;
-  --ts-ink: #29231d;
-  --ts-muted: #685d50;
-  --ts-accent: #8a3b13;
-  --ts-accent-hover: #702e0d;
-  --ts-on-accent: #fff8f0;
-  --ts-selected: #f4e2d4;
-  --ts-good: #2b6343;
-  --ts-good-bg: #e3eee3;
-  --ts-warn: #795211;
-  --ts-danger: #a23530;
-  --ts-danger-bg: #f7e4df;
-  --ts-danger-solid: #a23530;
-  --ts-danger-hover: #852924;
-  --ts-font: system-ui, sans-serif;
-  --ts-code: ui-monospace, "SFMono-Regular", Consolas, monospace;
+  color-scheme: light;
+
+  --c-canvas: 250 250 250;
+  --c-surface: 255 255 255;
+  --c-surface-raised: 255 255 255;
+  --c-surface-hover: 245 245 245;
+  --c-surface-active: 234 234 234;
+
+  --c-line: 229 229 229;
+  --c-line-strong: 212 212 212;
+
+  --c-fg: 10 10 10;
+  --c-fg-muted: 64 64 64;
+  --c-fg-subtle: 115 115 115;
+  --c-fg-faint: 163 163 163;
+
+  --c-accent: 94 106 210;
+  --c-accent-hover: 79 91 196;
+  --c-accent-fg: 255 255 255;
+
+  --c-success: 45 157 107;
+  --c-warning: 197 139 12;
+  --c-danger: 217 63 63;
+  --c-info: 47 127 209;
+
+  --ts-shadow-pop: 0 10px 24px rgb(0 0 0 / .18), 0 0 0 1px rgb(0 0 0 / .04);
+  --ts-backdrop: rgb(0 0 0 / .45);
+
+  --ts-radius-sm: 4px;
+  --ts-radius: 6px;
+  --ts-radius-lg: 8px;
+  --ts-radius-xl: 12px;
+
+  --ts-font: "Inter Variable", Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --ts-code: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+
+  /* Legacy aliases (used by content.css and older markup). */
+  --ts-canvas: rgb(var(--c-canvas));
+  --ts-surface: rgb(var(--c-surface-raised));
+  --ts-inset: rgb(var(--c-surface-hover));
+  --ts-line: rgb(var(--c-line));
+  --ts-control: rgb(var(--c-line-strong));
+  --ts-ink: rgb(var(--c-fg));
+  --ts-muted: rgb(var(--c-fg-subtle));
+  --ts-accent: rgb(var(--c-accent));
+  --ts-accent-hover: rgb(var(--c-accent-hover));
+  --ts-on-accent: rgb(var(--c-accent-fg));
+  --ts-selected: rgb(var(--c-surface-active));
+  --ts-good: rgb(var(--c-success));
+  --ts-good-bg: rgb(var(--c-success) / .1);
+  --ts-warn: rgb(var(--c-warning));
+  --ts-danger: rgb(var(--c-danger));
+  --ts-danger-bg: rgb(var(--c-danger) / .1);
+  --ts-danger-solid: rgb(var(--c-danger));
+  --ts-danger-hover: rgb(var(--c-danger) / .85);
 }
 
 @media (prefers-color-scheme: dark) {
   :where(.toolsmith-ui, .toolsmith-toggle, .ts-dialog) {
-    --ts-canvas: #181714;
-    --ts-surface: #23211c;
-    --ts-inset: #2d2a24;
-    --ts-line: #3b362d;
-    --ts-control: #8d8171;
-    --ts-ink: #f5eee2;
-    --ts-muted: #bdb1a0;
-    --ts-accent: #f9a66e;
-    --ts-accent-hover: #ffc096;
-    --ts-on-accent: #2d190d;
-    --ts-selected: #3c2b22;
-    --ts-good: #a7d5ad;
-    --ts-good-bg: #263729;
-    --ts-warn: #f2cb87;
-    --ts-danger: #ffaaa0;
-    --ts-danger-bg: #432a27;
-    --ts-danger-solid: #a23530;
-    --ts-danger-hover: #852924;
+    color-scheme: dark;
+
+    --c-canvas: 10 10 10;
+    --c-surface: 10 10 10;
+    --c-surface-raised: 23 23 23;
+    --c-surface-hover: 38 38 38;
+    --c-surface-active: 64 64 64;
+
+    --c-line: 38 38 38;
+    --c-line-strong: 64 64 64;
+
+    --c-fg: 250 250 250;
+    --c-fg-muted: 212 212 212;
+    --c-fg-subtle: 163 163 163;
+    --c-fg-faint: 115 115 115;
+
+    --c-accent: 124 134 232;
+    --c-accent-hover: 94 106 210;
+    --c-accent-fg: 255 255 255;
+
+    --c-success: 76 183 130;
+    --c-warning: 242 201 76;
+    --c-danger: 235 87 87;
+    --c-info: 78 167 252;
+
+    --ts-shadow-pop: 0 10px 24px rgb(0 0 0 / .5), 0 0 0 1px rgb(var(--c-line-strong));
+    --ts-backdrop: rgb(0 0 0 / .6);
   }
 }
 
+/* ---------------------------------------------------------------
+ * Dialog (console Modal / ConfirmDialog)
+ * ------------------------------------------------------------- */
 dialog.ts-dialog, .ts-dialog * { box-sizing: border-box; }
 dialog.ts-dialog {
   position: fixed;
   inset: 0;
   margin: auto;
-  inline-size: min(32rem, calc(100% - 2rem));
-  max-block-size: calc(100dvh - 2rem);
+  inline-size: min(28rem, calc(100% - 2rem));
+  max-block-size: min(82vh, 760px);
   padding: 0;
   overflow: auto;
-  border: 0;
-  border-radius: 1rem;
-  background: var(--ts-surface);
-  color: var(--ts-ink);
-  box-shadow: 0 20px 56px rgb(16 12 8 / .25);
-  font: .875rem/1.55 var(--ts-font);
+  border: 1px solid rgb(var(--c-line-strong));
+  border-radius: var(--ts-radius-xl);
+  background: rgb(var(--c-surface-raised));
+  color: rgb(var(--c-fg));
+  box-shadow: var(--ts-shadow-pop);
+  font: 400 13px/20px var(--ts-font);
   text-align: start;
+  -webkit-font-smoothing: antialiased;
 }
-
 dialog.ts-dialog:modal { overscroll-behavior: contain; }
 dialog.ts-dialog::backdrop {
-  background: rgb(20 16 12 / .62);
+  background: var(--ts-backdrop);
   overflow: hidden;
   overscroll-behavior: contain;
 }
 
-.ts-dialog .ts-dialog-body { padding: clamp(1rem, 4vw, 1.75rem); }
+.ts-dialog .ts-dialog-body { padding: 16px; }
 .ts-dialog .ts-dialog-title {
   margin: 0;
-  color: var(--ts-ink);
-  font: 720 1.375rem/1.2 var(--ts-font);
-  letter-spacing: -.025em;
+  color: rgb(var(--c-fg));
+  font: 500 14px/20px var(--ts-font);
 }
 .ts-dialog .ts-dialog-message {
-  margin: .65rem 0 0;
-  color: var(--ts-muted);
+  margin: 6px 0 0;
+  color: rgb(var(--c-fg-subtle));
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
@@ -87,44 +144,48 @@ dialog.ts-dialog::backdrop {
   display: flex;
   flex-wrap: wrap;
   justify-content: flex-end;
-  gap: .5rem;
+  gap: 6px;
   margin: 0;
-  padding: .875rem clamp(1rem, 4vw, 1.75rem);
-  border-top: 1px solid var(--ts-line);
-  background: var(--ts-canvas);
+  padding: 10px 16px;
+  border-top: 1px solid rgb(var(--c-line));
 }
 .ts-dialog .ts-dialog-button {
-  min-block-size: 2.75rem;
-  padding: .5rem .875rem;
-  border: 1px solid var(--ts-control);
-  border-radius: .5rem;
-  background: var(--ts-surface);
-  color: var(--ts-ink);
-  font: 650 .8125rem/1.3 var(--ts-font);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  block-size: 32px;
+  padding: 0 12px;
+  border: 1px solid rgb(var(--c-line));
+  border-radius: var(--ts-radius);
+  background: rgb(var(--c-surface-raised));
+  color: rgb(var(--c-fg-muted));
+  font: 500 13px/20px var(--ts-font);
+  white-space: nowrap;
   cursor: pointer;
+  transition: background-color .15s, color .15s, border-color .15s;
 }
-.ts-dialog .ts-dialog-button:hover { background: var(--ts-inset); }
+.ts-dialog .ts-dialog-button:hover { background: rgb(var(--c-surface-hover)); color: rgb(var(--c-fg)); }
 .ts-dialog .ts-dialog-button[data-action="primary"] {
   border-color: transparent;
-  background: var(--ts-accent);
-  color: var(--ts-on-accent);
+  background: rgb(var(--c-accent));
+  color: rgb(var(--c-accent-fg));
 }
-.ts-dialog .ts-dialog-button[data-action="primary"]:hover { background: var(--ts-accent-hover); }
+.ts-dialog .ts-dialog-button[data-action="primary"]:hover { background: rgb(var(--c-accent-hover)); }
 .ts-dialog .ts-dialog-button[data-action="danger"] {
-  border-color: transparent;
-  background: var(--ts-danger-solid);
-  color: #fff8f5;
+  border-color: rgb(var(--c-danger) / .3);
+  background: transparent;
+  color: rgb(var(--c-danger));
 }
-.ts-dialog .ts-dialog-button[data-action="danger"]:hover { background: var(--ts-danger-hover); }
+.ts-dialog .ts-dialog-button[data-action="danger"]:hover { background: rgb(var(--c-danger) / .1); }
 .ts-dialog :where(button, pre):focus-visible {
-  outline: 2px solid var(--ts-accent);
+  outline: 2px solid rgb(var(--c-accent) / .6);
   outline-offset: 2px;
 }
 
 @media (prefers-reduced-motion: no-preference) {
-  dialog.ts-dialog[open] { animation: ts-dialog-enter .18s cubic-bezier(.2, .8, .2, 1) both; }
+  dialog.ts-dialog[open] { animation: ts-dialog-enter .16s cubic-bezier(.2, .8, .2, 1) both; }
   @keyframes ts-dialog-enter {
-    from { opacity: 0; transform: translateY(.5rem); }
-    to { opacity: 1; transform: translateY(0); }
+    from { opacity: 0; transform: translateY(4px) scale(.99); }
+    to { opacity: 1; transform: none; }
   }
 }

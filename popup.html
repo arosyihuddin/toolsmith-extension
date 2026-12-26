@@ -9,17 +9,43 @@
 </head>
 <body class="toolsmith-ui popup">
   <header class="popup-header">
-    <div class="brand"><img src="logo.svg" width="28" height="28" alt=""> Toolsmith</div>
+    <div class="brand"><img src="logo.svg" width="24" height="24" alt=""> Toolsmith</div>
+    <button class="icon-button" id="optionsHeader" type="button" aria-label="Buka pengaturan" title="Pengaturan"><i data-icon="settings"></i></button>
   </header>
+
   <main class="popup-main">
-    <h1>Server MCP</h1>
-    <p class="meta popup-summary" id="state" role="status">Memeriksa server…</p>
-    <ul class="item-list" id="meta" aria-label="Koneksi server"></ul>
+    <section class="popup-card" aria-labelledby="serversHeading">
+      <div class="popup-card-head">
+        <h1 id="serversHeading">Server MCP</h1>
+        <span class="badge" id="state" role="status">Memeriksa…</span>
+      </div>
+      <ul class="item-list popup-list" id="meta" aria-label="Koneksi server"></ul>
+      <div class="popup-empty" id="popupEmpty" hidden>
+        <span class="empty-icon"><i data-icon="server" data-size="18"></i></span>
+        <p><strong>Belum ada server</strong></p>
+        <p class="meta">Tambahkan endpoint MCP untuk mulai memakai tool di chat.</p>
+        <button class="primary" id="addFirst" type="button"><i data-icon="plus" data-size="14"></i>Tambah server</button>
+      </div>
+    </section>
+
+    <section class="popup-card browser-control" aria-labelledby="browserControlTitle">
+      <div class="setting-row">
+        <span class="panel-icon"><i data-icon="pointer"></i></span>
+        <div class="setting-text">
+          <span class="setting-label" id="browserControlTitle">Kontrol browser</span>
+          <span class="browser-status" id="browserStatus" role="status">Nonaktif</span>
+        </div>
+        <label class="switch"><input type="checkbox" id="browserToggle" aria-labelledby="browserControlTitle"></label>
+      </div>
+      <p class="popup-activity" id="lastActivity" hidden></p>
+    </section>
   </main>
+
   <footer class="popup-footer">
     <p class="meta" id="popupHint" hidden></p>
-    <button class="primary" id="options" type="button">Buka pengaturan</button>
+    <button class="secondary" id="options" type="button">Buka pengaturan</button>
   </footer>
+  <script src="icons.js"></script>
   <script src="server-aliases.js"></script>
   <script src="popup.js"></script>
 </body>

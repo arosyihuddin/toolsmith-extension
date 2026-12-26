@@ -95,43 +95,75 @@ async function migrateLegacy() {
 // ----------------------------------------------------------------
 // Credentials
 
+const LOGIN_EXPIRED =
+  "Login OAuth kedaluwarsa. Buka Pengaturan lalu klik Hubungkan ulang.";
+const LOGIN_MISSING = "Server belum login. Buka Pengaturan lalu klik Hubungkan.";
+
 async function bearerFor(server) {
   if (!server) return "";
-  if (server.authMethod === "bearer") return server.token || "";
-  const oauth = server.oauth;
+  // Callers may hold a record read before a refresh elsewhere;
+  // always work from the stored one so a rotated token is used.
+  const latest = (server.id && (await getServer(server.id))) || server;
+  if (latest.authMethod === "bearer") return latest.token || "";
+  const oauth = latest.oauth;
   if (!oauth || !oauth.accessToken) return "";
   // Refresh silently when the access token is (nearly) expired.
   if (oauth.refreshToken && oauth.expiresAt && Date.now() > oauth.expiresAt - 60_000) {
     try {
-      await refreshServerToken(server);
+      return await refreshServerToken(latest.id);
     } catch {
-      // Refresh failure surfaces as an auth error on the call.
+      // A 401 on the call retries the refresh and reports clearly.
     }
   }
-  return (server.oauth && server.oauth.accessToken) || "";
+  return oauth.accessToken;
 }
 
-async function refreshServerToken(server) {
-  const discovery = await discoverServer(server);
-  const response = await fetch(discovery.token_endpoint, {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: new URLSearchParams({
-      grant_type: "refresh_token",
-      refresh_token: server.oauth.refreshToken,
-      client_id: server.oauth.clientId || "",
-    }),
-  });
-  if (!response.ok) throw new Error("Refresh token ditolak server.");
-  const data = await response.json();
-  await updateServer(server.id, (s) => {
-    s.oauth = {
-      ...(s.oauth || {}),
-      accessToken: data.access_token,
-      expiresAt: data.expires_in ? Date.now() + data.expires_in * 1000 : 0,
-    };
-    if (data.refresh_token) s.oauth.refreshToken = data.refresh_token;
-  });
+// The server's refresh tokens are single-use. Parallel callers
+// (popup probes, tool calls, browser control) must share one
+// refresh per server, or all but the first send an already-spent
+// token and the login looks broken.
+const refreshFlights = new Map();
+
+function refreshServerToken(serverOrId) {
+  const id = typeof serverOrId === "string" ? serverOrId : serverOrId && serverOrId.id;
+  if (refreshFlights.has(id)) return refreshFlights.get(id);
+  const flight = (async () => {
+    const server = await getServer(id);
+    if (!server) throw new Error("Server tidak ditemukan.");
+    const used = server.oauth && server.oauth.refreshToken;
+    if (!used) throw new Error(server.oauth && server.oauth.accessToken ? LOGIN_EXPIRED : LOGIN_MISSING);
+    const discovery = await discoverServer(server);
+    const response = await fetch(discovery.token_endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "refresh_token",
+        refresh_token: used,
+        client_id: server.oauth.clientId || "",
+      }),
+    });
+    if (!response.ok) {
+      // Someone else may have rotated it in the meantime.
+      const latest = await getServer(id);
+      if (latest && latest.oauth && latest.oauth.refreshToken && latest.oauth.refreshToken !== used) {
+        return latest.oauth.accessToken;
+      }
+      if (response.status >= 500) throw new Error(`Server gagal memperbarui token (HTTP ${response.status}).`);
+      throw new Error(LOGIN_EXPIRED);
+    }
+    const data = await response.json();
+    await updateServer(id, (s) => {
+      s.oauth = {
+        ...(s.oauth || {}),
+        accessToken: data.access_token,
+        expiresAt: data.expires_in ? Date.now() + data.expires_in * 1000 : 0,
+      };
+      if (data.refresh_token) s.oauth.refreshToken = data.refresh_token;
+    });
+    return data.access_token;
+  })().finally(() => refreshFlights.delete(id));
+  refreshFlights.set(id, flight);
+  return flight;
 }
 
 // OAuth discovery + dynamic client registration for one server.
@@ -273,7 +305,7 @@ async function ensureSession(server) {
     await rpc(server, session, "initialize", {
       protocolVersion: "2025-03-26",
       capabilities: {},
-      clientInfo: { name: "toolsmith-extension", version: "0.4.0" },
+      clientInfo: { name: "toolsmith-extension", version: "0.4.1" },
     });
     await rpc(server, session, "notifications/initialized", {}, { notification: true });
     return session;
@@ -307,7 +339,18 @@ async function rpc(server, session, method, params, opts = {}) {
     headers,
     body: JSON.stringify(body),
   });
-  if (!response.ok) throw new Error(`MCP HTTP ${response.status}`);
+  if (!response.ok) {
+    let detail = "";
+    try {
+      const data = await response.json();
+      detail = (data && (data.error?.message || data.error_description || data.error)) || "";
+    } catch {
+      // Body is optional.
+    }
+    const error = new Error(`MCP HTTP ${response.status}${detail ? `: ${detail}` : ""}`);
+    error.status = response.status;
+    throw error;
+  }
 
   const sid = response.headers.get("Mcp-Session-Id");
   if (sid) session.id = sid;
@@ -428,7 +471,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
             name: message.name,
             arguments: message.arguments || {},
           }),
-        );
+        { idempotent: false });
         sendResponse({
           ok: true,
           isError: Boolean(result && result.isError),
@@ -440,6 +483,10 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       } else if (message.type === "toolsmith:disconnect") {
         await disconnectServer(message.serverId);
         sendResponse({ ok: true });
+      } else if (String(message.type).startsWith("toolsmith:browser") &&
+          typeof bcHandleMessage === "function") {
+        // Browser-control messages (take over / hand back a tab).
+        sendResponse(await bcHandleMessage(message, _sender));
       } else {
         sendResponse({ ok: false, error: "Unknown message type" });
       }
@@ -450,17 +497,54 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   return true; // Async response.
 });
 
-// Retry a tool call once when a session goes stale mid-flight.
-async function withSession(server, fn) {
-  let session;
-  try {
-    session = await ensureSession(server);
-    return await fn(session);
-  } catch (err) {
-    if (/session|400|401/i.test(String(err && err.message))) {
-      if (sessions.get(server.id) === session) sessions.delete(server.id);
-      return fn(await ensureSession(server));
+// Recover from the usual reasons a working server "disconnects":
+// - 404 Unknown MCP session: the server dropped the session (idle
+//   for an hour, or the server restarted). Start a new one.
+// - 401: the access token expired or was rotated. Refresh it once.
+// - Network error on a read-only call: the server is restarting.
+// Each cause is retried at most once; nothing here re-sends a
+// tools/call the server may already have run.
+async function withSession(server, fn, { idempotent = true } = {}) {
+  let refreshed = false;
+  let renewed = false;
+  let waited = false;
+  for (;;) {
+    let session;
+    try {
+      session = await ensureSession(server);
+      return await fn(session);
+    } catch (err) {
+      if (session && sessions.get(server.id) === session) sessions.delete(server.id);
+      const status = err && err.status;
+      const message = String((err && err.message) || err);
+      if (status === 401 && server.authMethod !== "bearer" && !refreshed) {
+        refreshed = true;
+        await refreshServerToken(server.id);
+        continue;
+      }
+      if (status === 401) {
+        throw new Error(server.authMethod === "bearer"
+          ? "Token API ditolak server. Periksa token di Pengaturan."
+          : LOGIN_EXPIRED);
+      }
+      if ((status === 404 || /session/i.test(message)) && !renewed) {
+        renewed = true;
+        continue;
+      }
+      if (err instanceof TypeError && idempotent && !waited) {
+        waited = true;
+        await new Promise((resolve) => (typeof setTimeout === "function" ? setTimeout(resolve, 1_000) : resolve()));
+        continue;
+      }
+      if (err instanceof TypeError) {
+        throw new Error("Server tidak bisa dihubungi. Pastikan server menyala dan URL-nya benar.");
+      }
+      throw err;
     }
-    throw err;
   }
 }
+
+// Browser control (opt-in, default off): shares this scope's
+// server helpers (getServers, getServer, bearerFor, originOf).
+// Guarded so non-service-worker contexts (tests) can load this file.
+if (typeof importScripts === "function") importScripts("browser-control.js");

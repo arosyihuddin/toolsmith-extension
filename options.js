@@ -520,8 +520,11 @@ function showTab(which) {
     const active = name === which;
     document.getElementById(pageId).hidden = !active;
     button.classList.toggle("active", active);
-    if (active) button.setAttribute("aria-current", "page");
-    else button.removeAttribute("aria-current");
+    if (active) {
+      button.setAttribute("aria-current", "page");
+      const title = document.getElementById(pageId).getAttribute("aria-labelledby");
+      document.getElementById("topbarTitle").textContent = document.getElementById(title).textContent;
+    } else button.removeAttribute("aria-current");
   }
   const hash = which === "tools" ? "" : "#" + which;
   if (location.hash !== hash) history.replaceState(null, "", location.pathname + hash);

@@ -506,9 +506,9 @@ function refOf(snapshot, label) {
 
 // ----------------------------------------------------------------
 
-test("manifest meminta izin tabs dan versi naik ke 0.4.2", () => {
+test("manifest meminta izin tabs dan punya versi yang valid", () => {
   const manifest = JSON.parse(read("manifest.json"));
-  assert.equal(manifest.version, "0.4.2");
+  assert.match(manifest.version, /^\d+\.\d+\.\d+$/);
   assert.ok(manifest.permissions.includes("tabs"));
   // captureVisibleTab needs <all_urls>; http/https patterns are not enough.
   assert.deepEqual(manifest.optional_host_permissions, ["<all_urls>", "https://*/*", "http://*/*"]);

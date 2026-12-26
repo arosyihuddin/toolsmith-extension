@@ -42,12 +42,16 @@
       </div>
     </aside>
 
-    <main class="main">
+    <div class="main-column">
+      <header class="topbar">
+        <h1 class="topbar-title" id="topbarTitle">Server MCP</h1>
+      </header>
+      <main class="main">
       <!-- ============ Server ============ -->
       <section class="page" id="tabTools" aria-labelledby="serversTitle">
         <header class="page-header">
           <div>
-            <h1 id="serversTitle">Server MCP</h1>
+            <h2 class="sr-only" id="serversTitle">Server MCP</h2>
             <p class="page-desc">Sebut <code>@nama-server</code> di chat untuk memilih koneksi.</p>
           </div>
           <button class="primary" id="addServer" type="button"><i data-icon="plus" data-size="14"></i>Tambah server</button>
@@ -113,7 +117,7 @@
       <section class="page" id="tabPerms" aria-labelledby="permissionsTitle" hidden>
         <header class="page-header">
           <div>
-            <h1 id="permissionsTitle">Izin tool</h1>
+            <h2 class="sr-only" id="permissionsTitle">Izin tool</h2>
             <p class="page-desc">Atur apa yang terjadi saat model memanggil sebuah tool.</p>
           </div>
         </header>
@@ -132,7 +136,7 @@
       <section class="page" id="tabSites" aria-labelledby="sitesTitle" hidden>
         <header class="page-header">
           <div>
-            <h1 id="sitesTitle">Situs chat</h1>
+            <h2 class="sr-only" id="sitesTitle">Situs chat</h2>
             <p class="page-desc">Tempat tombol Toolsmith muncul di samping kotak pesan.</p>
           </div>
           <button class="primary" id="addChatSite" type="button"><i data-icon="plus" data-size="14"></i>Tambah situs</button>
@@ -183,7 +187,7 @@
       <section class="page" id="tabChats" aria-labelledby="chatsTitle" hidden>
         <header class="page-header">
           <div>
-            <h1 id="chatsTitle">Chat aktif</h1>
+            <h2 class="sr-only" id="chatsTitle">Chat aktif</h2>
             <p class="page-desc">Chat yang sedang memakai Toolsmith. Matikan untuk melepasnya.</p>
           </div>
         </header>
@@ -202,7 +206,7 @@
       <section class="page" id="tabActivity" aria-labelledby="activityTitle" hidden>
         <header class="page-header">
           <div>
-            <h1 id="activityTitle">Aktivitas browser</h1>
+            <h2 class="sr-only" id="activityTitle">Aktivitas browser</h2>
             <p class="page-desc">Semua yang dilakukan server di browser ini. Klik halaman yang sedang dikendalikan untuk mengambil alih.</p>
           </div>
           <button class="secondary" id="clearActivity" type="button"><i data-icon="trash" data-size="14"></i>Hapus riwayat</button>
@@ -226,7 +230,8 @@
           </div>
         </div>
       </section>
-    </main>
+      </main>
+    </div>
   </div>
 
   <!-- ============ Server modal ============ -->

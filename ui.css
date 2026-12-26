@@ -170,17 +170,19 @@ code, .mono { font-family: var(--ts-code); font-size: 12px; overflow-wrap: anywh
 .app-shell {
   display: grid;
   grid-template-columns: 232px minmax(0, 1fr);
-  min-block-size: 100vh;
+  block-size: 100vh;
+  overflow: hidden;
+  background: rgb(var(--c-canvas));
 }
+/* Sidebar and top bar share the canvas; the content panel sits inside with a
+   rounded top-left corner, like Toolsmith Console. */
 .sidebar {
-  position: sticky;
-  top: 0;
   display: flex;
   flex-direction: column;
   gap: 16px;
-  block-size: 100vh;
+  min-block-size: 0;
   padding: 12px 8px;
-  border-inline-end: 1px solid rgb(var(--c-line));
+  overflow-y: auto;
   background: rgb(var(--c-canvas));
 }
 .sidebar-brand { display: flex; align-items: center; gap: 10px; padding: 4px 8px; }
@@ -231,17 +233,56 @@ code, .mono { font-family: var(--ts-code); font-size: 12px; overflow-wrap: anywh
 .sidebar-status[data-state="bad"] .dot { background: rgb(var(--c-danger)); }
 .sidebar-version { color: rgb(var(--c-fg-faint)); font: 400 11px/16px var(--ts-code); }
 
-.main { min-inline-size: 0; background: rgb(var(--c-surface)); }
-.page { max-inline-size: 880px; margin-inline: auto; padding: 28px 32px 56px; }
+.main-column { display: flex; flex-direction: column; min-inline-size: 0; min-block-size: 0; }
+.topbar {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 12px;
+  block-size: 48px;
+  padding: 0 16px;
+  background: rgb(var(--c-canvas));
+}
+.topbar-title {
+  overflow: hidden;
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 600;
+  letter-spacing: -.01em;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.main {
+  flex: 1;
+  min-block-size: 0;
+  overflow-y: auto;
+  border-top: 1px solid rgb(var(--c-line));
+  border-inline-start: 1px solid rgb(var(--c-line));
+  border-start-start-radius: 16px;
+  background: rgb(var(--c-surface));
+}
+/* Same inset as the console pages (Terminal): 20px, 12px on small screens. */
+.page { padding: 20px; }
+.sr-only {
+  position: absolute;
+  inline-size: 1px;
+  block-size: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
+}
 .page-header {
   display: flex;
   flex-wrap: wrap;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
   gap: 12px 16px;
-  margin-block-end: 20px;
+  margin-block-end: 16px;
 }
-.page-desc { margin-block-start: 2px; color: rgb(var(--c-fg-subtle)); max-inline-size: 65ch; }
+.page-desc { color: rgb(var(--c-fg-subtle)); max-inline-size: 65ch; }
 .page-body { display: grid; gap: 16px; }
 
 /* ================================================================
@@ -680,22 +721,19 @@ dialog.modal-wide { inline-size: min(640px, calc(100% - 2rem)); }
  * Responsive
  * ============================================================== */
 @media (max-width: 52rem) {
-  .app-shell { grid-template-columns: minmax(0, 1fr); }
+  .app-shell { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
   .sidebar {
-    position: sticky;
-    z-index: 2;
     flex-direction: row;
     align-items: center;
-    block-size: auto;
     padding: 8px 12px;
-    border-inline-end: 0;
-    border-bottom: 1px solid rgb(var(--c-line));
     overflow-x: auto;
+    overflow-y: hidden;
   }
   .sidebar-brand-text, .sidebar-footer { display: none; }
   .tabs { display: flex; gap: 2px; }
   .tab { inline-size: auto; }
-  .page { padding: 20px 16px 40px; }
+  .topbar { block-size: 40px; padding: 0 12px; }
+  .page { padding: 12px; }
 }
 @media (max-width: 40rem) {
   .server-item, .armed-item, .tool { flex-wrap: wrap; }

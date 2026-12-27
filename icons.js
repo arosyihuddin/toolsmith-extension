@@ -1,4 +1,6 @@
-// Small Lucide-style icon set (same family as Toolsmith Console).
+// Small icon set with path data from Lucide (https://lucide.dev, ISC;
+// Feather-derived icons MIT), the same family as Toolsmith Console.
+// See THIRD_PARTY_LICENSES.
 // Usage: <i data-icon="server"></i> is hydrated by hydrateIcons(),
 // or call icon("server") to get an <svg> element.
 const TS_ICONS = {

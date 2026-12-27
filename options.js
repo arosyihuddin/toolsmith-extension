@@ -680,7 +680,7 @@ async function renderBrowserControl() {
   browserToggleEl.checked = Boolean(config.enabled) && servers.length > 0;
   browserGroupEl.checked = config.groupTabs !== false;
 
-  const hasAllUrls = await chrome.permissions.contains({ origins: ["<all_urls>"] }).catch(() => true);
+  const hasAllUrls = await chrome.permissions.contains({ origins: ["<all_urls>"], permissions: ["webNavigation", "downloads"] }).catch(() => true);
   document.getElementById("browserGrant").hidden = !(config.enabled && servers.length && !hasAllUrls);
   const [label, cls] = browserStatusLabel(stored.browserControlStatus, config);
   browserStatusEl.textContent = servers.length ? label : "Nonaktif";
@@ -714,9 +714,11 @@ browserToggleEl.addEventListener("change", async () => {
   if (enabled) {
     // Snapshots need host access on every site, and Chrome only lets
     // captureVisibleTab run with <all_urls> (http/https patterns are not
-    // enough). Request it here so it comes from the click gesture.
+    // enough). webNavigation places iframes in the page snapshot and
+    // downloads lets the server see files its tabs download.
+    // Request both here so they come from the click gesture.
     const granted = await chrome.permissions
-      .request({ origins: ["<all_urls>"] })
+      .request({ origins: ["<all_urls>"], permissions: ["webNavigation", "downloads"] })
       .catch(() => false);
     if (!granted) {
       browserToggleEl.checked = false;
@@ -914,6 +916,6 @@ setInterval(() => {
 // Existing installs enabled browser control before <all_urls> was
 // requested; let the user grant it without toggling off and on.
 document.getElementById("browserGrantButton").addEventListener("click", async () => {
-  await chrome.permissions.request({ origins: ["<all_urls>"] }).catch(() => false);
+  await chrome.permissions.request({ origins: ["<all_urls>"], permissions: ["webNavigation", "downloads"] }).catch(() => false);
   renderBrowserControl();
 });

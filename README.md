@@ -137,8 +137,22 @@ toggle, or **Pengaturan → Server → Kontrol browser**), the extension
 keeps a WebSocket to your chosen MCP server (`/browser/ws`) so the
 server's browser tools can drive this browser: list/open/close/select
 tabs, navigate, read a compact aria-style snapshot of the page (with
-`[ref=eN]` markers on interactive elements), click and type by ref,
-press keys, and take screenshots. Enabling it asks Chrome for access
+`[ref=eN]` markers on interactive elements), click (left, right,
+middle, double, with modifier keys), hover, drag and drop, and type by
+ref, press keys, take screenshots, answer `alert`/`confirm`/`prompt`,
+follow popups, upload workspace files and list downloads. Snapshots
+and refs reach into shadow DOM (open and closed roots) and iframes,
+including cross-origin and nested ones (refs like `f7:e12`).
+
+Dialogs: while browser control is on, a small script wraps `alert`,
+`confirm` and `prompt` in every page. It only answers for the page in
+tabs Toolsmith drives (alerts closed, confirms dismissed, prompts
+cancelled, unless the server chose otherwise for the next one); in
+every other tab, and in tabs you take over, the browser's own dialogs
+appear as usual. Turning browser control on also asks for the
+`webNavigation` permission (to place iframes in the snapshot) and
+`downloads` (to report file names and status of downloads Toolsmith
+tabs start; contents are never read). Enabling it asks Chrome for access
 to all sites (`https://*/*` + `http://*/*`), which page snapshots and
 screenshots need. Password values are never included in snapshots.
 Turn the toggle off at any time to disconnect immediately.
@@ -158,6 +172,22 @@ While the server works in the browser:
   including which server opened which tab. Typed text is never
   logged, only its length. The frame and cursor are hidden while a
   screenshot is taken.
+
+Hover and drag use DOM events sent to the element, not real mouse
+input: menus opened only by CSS `:hover` and the browser's own
+right-click menu do not appear.
+
+## Tests
+
+- `bun test` runs the unit tests against a simulated DOM.
+- `tests/e2e/automation.mjs` drives `tests/fixtures/automation.html`
+  in a real Chromium with the extension loaded, through the same path
+  MCP commands take:
+
+  ```sh
+  PLAYWRIGHT_CORE=/path/to/node_modules/playwright-core/index.js \
+  CHROME=/path/to/chrome bun tests/e2e/automation.mjs
+  ```
 
 ## Layout
 
@@ -194,3 +224,7 @@ While the server works in the browser:
 - Chrome throttles hidden tabs, so an ongoing tool loop slows down
   while the Gemini tab is in the background. It continues, just
   slower.
+
+## License
+
+Toolsmith Extension is licensed under the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE).

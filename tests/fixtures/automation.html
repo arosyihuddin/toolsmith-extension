@@ -1,0 +1,175 @@
+<!doctype html>
+<!--
+  Local page for testing browser automation in a real Chromium
+  (tests/e2e/automation.mjs). Every interaction writes a line to #log,
+  which the test reads back.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Toolsmith automation fixture</title>
+<style>
+  body { font: 14px/1.4 system-ui, sans-serif; margin: 24px; }
+  section { margin-block-end: 24px; }
+  .menu { display: none; }
+  .menu.open { display: block; }
+  .zone { display: inline-block; vertical-align: top; width: 180px; min-height: 90px; margin-inline-end: 24px; padding: 8px; border: 1px solid #999; }
+  .card { padding: 6px 8px; margin: 4px 0; border: 1px solid #666; background: #eee; user-select: none; }
+</style>
+</head>
+<body>
+<h1>Automation fixture</h1>
+
+<section>
+  <h2>Shadow DOM</h2>
+  <x-card id="openHost"><button id="slotted">Slotted button</button></x-card>
+  <x-closed id="closedHost"></x-closed>
+</section>
+
+<section>
+  <h2>Hover</h2>
+  <div id="hoverTarget" role="button" tabindex="0">Products menu</div>
+  <ul class="menu" id="hoverMenu"><li><a href="#hover-item">Hover item</a></li></ul>
+  <button id="elsewhere">Somewhere else</button>
+</section>
+
+<section>
+  <h2>Mouse buttons</h2>
+  <div id="rightTarget" role="button" tabindex="0">Right click me</div>
+  <button id="double">Double click me</button>
+  <button id="shift">Shift click me</button>
+</section>
+
+<section>
+  <h2>HTML5 drag</h2>
+  <div class="zone" id="html5From" aria-label="HTML5 from"><div class="card" id="html5Card" draggable="true" role="button" tabindex="0">HTML5 card</div></div>
+  <div class="zone" id="html5To" role="region" aria-label="HTML5 drop zone"><button id="html5ToButton">HTML5 drop target</button></div>
+</section>
+
+<section>
+  <h2>Pointer drag</h2>
+  <div class="zone" id="pointerFrom"><div class="card" id="pointerCard" role="button" tabindex="0">Pointer card</div></div>
+  <div class="zone" id="pointerTo"><button id="pointerToButton">Pointer drop target</button></div>
+</section>
+
+<section>
+  <h2>Frames</h2>
+  <iframe id="sameFrame" title="same origin" srcdoc="<button onclick=&quot;this.textContent='Frame clicked'&quot;>Frame button</button>"></iframe>
+  <!-- Filled in by the test server: a page on another origin with a nested frame. -->
+  <iframe id="crossFrame" title="cross origin" src="CROSS_ORIGIN_URL"></iframe>
+  <iframe id="hiddenFrame" style="display:none" srcdoc="<button>Hidden frame button</button>"></iframe>
+</section>
+
+<section>
+  <h2>Dialogs</h2>
+  <button id="alertBtn">Show alert</button>
+  <button id="confirmBtn">Ask confirm</button>
+  <button id="promptBtn">Ask prompt</button>
+</section>
+
+<section>
+  <h2>Popup</h2>
+  <button id="popupBtn">Open popup</button>
+</section>
+
+<section>
+  <h2>Files</h2>
+  <label>Upload one <input type="file" id="single" aria-label="Upload one"></label>
+  <label>Upload many <input type="file" id="many" multiple aria-label="Upload many"></label>
+  <div id="dropZone" role="button" tabindex="0" aria-label="Drop files here" style="width:200px;height:60px;border:1px dashed #999">Drop files here</div>
+  <div id="inputZone" role="button" tabindex="0" aria-label="Zone with input" style="width:200px;height:60px;border:1px dashed #999">Zone with input<input type="file" id="zoneInput" hidden></div>
+  <a href="/download/report.csv" id="downloadLink">Download report</a>
+</section>
+
+<pre id="log" aria-label="log"></pre>
+
+<script>
+  const log = (line) => { document.getElementById("log").textContent += line + "\n"; };
+
+  // Open shadow root with a slot and a nested shadow root inside it.
+  customElements.define("x-inner", class extends HTMLElement {
+    constructor() {
+      super();
+      const root = this.attachShadow({ mode: "open" });
+      root.innerHTML = '<button>Nested shadow button</button>';
+      root.querySelector("button").addEventListener("click", () => log("nested-shadow-click"));
+    }
+  });
+  customElements.define("x-card", class extends HTMLElement {
+    constructor() {
+      super();
+      const root = this.attachShadow({ mode: "open" });
+      root.innerHTML = '<p>Shadow card text</p><button id="inShadow">Shadow button</button><slot></slot><x-inner></x-inner>';
+      root.getElementById("inShadow").addEventListener("click", () => log("shadow-click"));
+    }
+  });
+  customElements.define("x-closed", class extends HTMLElement {
+    constructor() {
+      super();
+      const root = this.attachShadow({ mode: "closed" });
+      root.innerHTML = '<button>Closed shadow button</button>';
+      root.querySelector("button").addEventListener("click", () => log("closed-shadow-click"));
+    }
+  });
+  document.getElementById("slotted").addEventListener("click", () => log("slotted-click"));
+
+  // Hover menu that opens on mouseenter and closes on mouseleave.
+  const hoverTarget = document.getElementById("hoverTarget");
+  hoverTarget.addEventListener("mouseenter", () => { document.getElementById("hoverMenu").classList.add("open"); log("hover-enter"); });
+  hoverTarget.addEventListener("mouseleave", () => { document.getElementById("hoverMenu").classList.remove("open"); log("hover-leave"); });
+
+  // Mouse buttons.
+  document.getElementById("rightTarget").addEventListener("contextmenu", (e) => { e.preventDefault(); log("contextmenu button=" + e.button); });
+  let clicks = 0;
+  document.getElementById("double").addEventListener("click", () => { clicks++; });
+  document.getElementById("double").addEventListener("dblclick", (e) => log("dblclick detail=" + e.detail + " clicks=" + clicks));
+  document.getElementById("shift").addEventListener("click", (e) => log("shift-click shiftKey=" + e.shiftKey));
+
+  // HTML5 drag and drop.
+  document.getElementById("html5Card").addEventListener("dragstart", (e) => { e.dataTransfer.setData("text/plain", "html5Card"); });
+  const html5To = document.getElementById("html5To");
+  html5To.addEventListener("dragover", (e) => e.preventDefault());
+  html5To.addEventListener("drop", (e) => {
+    e.preventDefault();
+    const id = e.dataTransfer.getData("text/plain");
+    html5To.appendChild(document.getElementById(id));
+    log("html5-drop " + id);
+  });
+
+  // Files.
+  for (const id of ["single", "many", "zoneInput"]) {
+    document.getElementById(id).addEventListener("change", (e) => {
+      const files = [...e.target.files];
+      Promise.all(files.map((f) => f.text())).then((texts) => log(id + "-change " + files.map((f, i) => f.name + ":" + f.type + ":" + texts[i]).join(",")));
+    });
+  }
+  const zone = document.getElementById("dropZone");
+  zone.addEventListener("dragover", (e) => e.preventDefault());
+  zone.addEventListener("drop", (e) => { e.preventDefault(); log("drop-files " + [...e.dataTransfer.files].map((f) => f.name).join(",")); });
+
+  // Native dialogs.
+  document.getElementById("alertBtn").addEventListener("click", () => { alert("Saved"); log("alert-returned"); });
+  document.getElementById("confirmBtn").addEventListener("click", () => log("confirm=" + confirm("Delete this item?")));
+  document.getElementById("promptBtn").addEventListener("click", () => log("prompt=" + JSON.stringify(prompt("Your name?", "default"))));
+
+  // Popup window.
+  document.getElementById("popupBtn").addEventListener("click", () => { window.open("/popup", "toolsmithPopup", "width=420,height=320"); log("popup-opened"); });
+
+  // Pointer drag with a 4px start threshold, like drag libraries.
+  const card = document.getElementById("pointerCard");
+  let start = null, dragging = false;
+  card.addEventListener("pointerdown", (e) => { start = { x: e.clientX, y: e.clientY }; dragging = false; });
+  document.addEventListener("pointermove", (e) => {
+    if (!start || !(e.buttons & 1)) return;
+    if (!dragging && Math.hypot(e.clientX - start.x, e.clientY - start.y) > 4) dragging = true;
+  });
+  document.addEventListener("pointerup", (e) => {
+    if (!start) return;
+    const over = document.elementFromPoint(e.clientX, e.clientY);
+    const zone = over && over.closest(".zone");
+    if (dragging && zone && zone.id === "pointerTo") { zone.appendChild(card); log("pointer-drop"); }
+    start = null; dragging = false;
+  });
+</script>
+</body>
+</html>

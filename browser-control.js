@@ -322,6 +322,47 @@ async function bcConnect(config, server) {
   };
 }
 
+const BC_DIALOG_SCRIPT_ID = "toolsmith-dialog-hook";
+
+// Registered for every page while browser control is on. It stays
+// passive (the browser's own dialogs) until the page agent marks a
+// document as a Toolsmith tab. Needs the <all_urls> grant; without it
+// registration fails quietly and dialogs keep their usual behaviour.
+async function bcSetDialogHook(enabled) {
+  const scripting = chrome.scripting;
+  if (!scripting || !scripting.registerContentScripts || !scripting.getRegisteredContentScripts) return;
+  try {
+    const existing = await scripting.getRegisteredContentScripts({ ids: [BC_DIALOG_SCRIPT_ID] });
+    if (enabled && !existing.length) {
+      await scripting.registerContentScripts([{
+        id: BC_DIALOG_SCRIPT_ID,
+        js: ["dialog-hook.js"],
+        matches: ["<all_urls>"],
+        runAt: "document_start",
+        allFrames: true,
+        matchOriginAsFallback: true,
+        world: "MAIN",
+        persistAcrossSessions: true,
+      }]);
+    } else if (!enabled && existing.length) {
+      await scripting.unregisterContentScripts({ ids: [BC_DIALOG_SCRIPT_ID] });
+    }
+  } catch {
+    // No <all_urls> yet: dialogs stay as they are.
+  }
+}
+
+// Pages loaded before the hook was registered get it now.
+async function bcInjectDialogHook(tabId) {
+  if (!chrome.scripting || !chrome.scripting.executeScript) return;
+  await chrome.scripting.executeScript({
+    target: { tabId, allFrames: true },
+    files: ["dialog-hook.js"],
+    world: "MAIN",
+    injectImmediately: true,
+  }).catch(() => {});
+}
+
 async function bcEvaluate() {
   if (bcEvaluating) {
     bcEvaluateAgain = true;
@@ -330,6 +371,7 @@ async function bcEvaluate() {
   bcEvaluating = true;
   try {
     let config = await bcLoadConfig();
+    await bcSetDialogHook(Boolean(config.enabled));
     if (!config.enabled) {
       bcAuthFailedSignature = "";
       bcBackoffIndex = 0;
@@ -373,7 +415,7 @@ async function bcRunCommand(socket, message) {
   if (caller) bcCaller = caller;
   bcBeginWork();
   try {
-    const result = await bcExecute(method, params);
+    const result = await bcHandleCommand(method, params);
     bcSend(socket, { type: "result", id, ok: true, result });
     bcRecord(method, params, result, null);
   } catch (err) {
@@ -466,12 +508,14 @@ async function bcResolveTab(tabId) {
 }
 
 function bcTabInfo(tab) {
-  return {
+  const info = {
     tabId: tab.id,
     url: tab.url || "",
     title: tab.title || "",
     active: Boolean(tab.active),
   };
+  if (tab.openerTabId !== undefined) info.openerTabId = tab.openerTabId;
+  return info;
 }
 
 // tabs.list extras so the server knows which tabs are its own and
@@ -513,15 +557,82 @@ function bcWaitForLoad(tabId, timeoutMs) {
   });
 }
 
+// Refs from frames other than the top one carry their frame: "f7:e12".
+const BC_FRAME_REF = /^f(\d+):(e\d+)$/;
+const BC_REF_KEYS = ["ref", "from", "to", "usernameRef"];
+const BC_AGENT_TIMEOUT_MS = 45_000;
+const BC_MAX_FRAMES = 20;
+const BC_SNAPSHOT_TOTAL_CHARS = 40_000;
+
+function bcSplitRef(ref) {
+  const match = typeof ref === "string" ? ref.match(BC_FRAME_REF) : null;
+  return match ? { frameId: Number(match[1]), ref: match[2] } : { frameId: 0, ref };
+}
+
+// Strips frame prefixes from every ref in a payload. All refs of one
+// action must come from the same frame.
+function bcFramePayload(payload) {
+  const out = { ...(payload || {}) };
+  let frameId = null;
+  for (const key of BC_REF_KEYS) {
+    if (out[key] === undefined || out[key] === null || out[key] === "") continue;
+    const split = bcSplitRef(out[key]);
+    if (frameId !== null && split.frameId !== frameId) {
+      throw new Error("Semua ref dalam satu aksi harus berasal dari frame yang sama.");
+    }
+    frameId = split.frameId;
+    out[key] = split.ref;
+  }
+  return { frameId: frameId || 0, payload: out };
+}
+
+// Dialog answering is on in tabs Toolsmith drives and off in tabs the
+// user has taken over (and in tabs Toolsmith has no record of).
+async function bcDialogMode(tabId) {
+  const record = await bcTabRecord(tabId).catch(() => null);
+  return record && record.state !== "user" ? "on" : "off";
+}
+
+const bcDialogs = new Map(); // tabId -> answered dialogs not yet reported
+function bcKeepDialogs(tabId, frameId, dialogs) {
+  if (!Array.isArray(dialogs) || !dialogs.length) return;
+  const list = bcDialogs.get(tabId) || [];
+  for (const d of dialogs) list.push(frameId ? { ...d, frameId } : d);
+  bcDialogs.set(tabId, list.slice(-20));
+}
+function bcTakeDialogs(tabId) {
+  const list = bcDialogs.get(tabId) || [];
+  bcDialogs.delete(tabId);
+  return list;
+}
+
+function bcWithTimeout(promise, tabId) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(
+      `Halaman di tab ${tabId} tidak merespons dalam ${BC_AGENT_TIMEOUT_MS / 1000} detik. ` +
+        "Bisa jadi ada dialog bawaan browser (alert, confirm, prompt) yang terbuka sebelum Toolsmith " +
+        "menanganinya; tutup dialog itu di browser, lalu coba lagi.",
+    )), BC_AGENT_TIMEOUT_MS);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
 async function bcRunAgent(tabId, action, payload) {
+  const framed = bcFramePayload(payload);
+  const mode = await bcDialogMode(tabId);
   let results;
   try {
-    results = await chrome.scripting.executeScript({
-      target: { tabId },
+    results = await bcWithTimeout(chrome.scripting.executeScript({
+      target: framed.frameId ? { tabId, frameIds: [framed.frameId] } : { tabId },
       func: toolsmithPageAgent,
-      args: [action, payload || {}],
-    });
+      args: [action, { ...framed.payload, _dialogMode: mode }],
+    }), tabId);
   } catch (err) {
+    if (/tidak merespons/.test(String(err && err.message))) throw err;
+    if (framed.frameId && /frame|No frame/i.test(String(err && err.message))) {
+      throw new Error(`Frame ${framed.frameId} sudah tidak ada di tab ini. Ambil snapshot lagi.`);
+    }
     throw new Error(
       `Tidak bisa mengakses halaman di tab ${tabId} (${String((err && err.message) || err)}). ` +
         "Halaman internal browser (chrome:// dan sejenisnya) tidak bisa dikendalikan.",
@@ -529,8 +640,95 @@ async function bcRunAgent(tabId, action, payload) {
   }
   const result = results && results[0] && results[0].result;
   if (!result) throw new Error("Halaman tidak mengembalikan hasil. Coba snapshot lagi.");
+  bcKeepDialogs(tabId, framed.frameId, result.dialogs);
   if (result.ok === false) throw new Error(result.error || "Aksi di halaman gagal.");
   return result;
+}
+
+// Runs the agent in every frame of the tab. Frames that cannot be
+// reached (no access, gone mid-run) are left out.
+async function bcRunAgentAllFrames(tabId, action, payload) {
+  const mode = await bcDialogMode(tabId);
+  const results = await bcWithTimeout(chrome.scripting.executeScript({
+    target: { tabId, allFrames: true },
+    func: toolsmithPageAgent,
+    args: [action, { ...(payload || {}), _dialogMode: mode }],
+  }), tabId);
+  const frames = [];
+  for (const entry of results || []) {
+    const result = entry && entry.result;
+    if (!result) continue;
+    bcKeepDialogs(tabId, entry.frameId || 0, result.dialogs);
+    frames.push({ frameId: entry.frameId || 0, result });
+  }
+  return frames.sort((a, b) => a.frameId - b.frameId);
+}
+
+async function bcFrameTree(tabId) {
+  if (!chrome.webNavigation || !chrome.webNavigation.getAllFrames) return null;
+  try {
+    const frames = await chrome.webNavigation.getAllFrames({ tabId });
+    const tree = new Map();
+    for (const f of frames || []) tree.set(f.frameId, { parentFrameId: f.parentFrameId, url: f.url || "" });
+    return tree;
+  } catch {
+    return null;
+  }
+}
+
+function bcSameFrameUrl(a, b) {
+  if (!a || !b) return false;
+  return a.replace(/#.*$/, "") === b.replace(/#.*$/, "");
+}
+
+// One snapshot for the whole tab: each frame's lines go under the
+// "- iframe" line its parent printed, with refs prefixed "fN:".
+// Frames whose iframe the parent did not print (hidden) are left out.
+function bcComposeSnapshot(frames, tree) {
+  const byId = new Map(frames.map((f) => [f.frameId, f]));
+  const used = new Set([0]);
+  const top = byId.get(0);
+  if (!top) return { snapshot: "", frames: 0 };
+  let shown = 1;
+  let budget = BC_SNAPSHOT_TOTAL_CHARS;
+
+  function childrenOf(frameId) {
+    return frames.filter((f) => !used.has(f.frameId) &&
+      (tree ? (tree.get(f.frameId) || {}).parentFrameId === frameId : true));
+  }
+  function render(frame, indent, depth) {
+    const out = [];
+    const text = String(frame.result.snapshot || "");
+    const lines = frame.frameId
+      ? text.replace(/\[ref=(e\d+)\]/g, `[ref=f${frame.frameId}:$1]`).split("\n")
+      : text.split("\n");
+    for (const line of lines) {
+      if (budget <= 0) break;
+      const iframe = line.match(/^(\s*)- iframe(?:: (.*))?$/);
+      if (!iframe || depth >= 5 || shown >= BC_MAX_FRAMES) {
+        out.push(indent + line);
+        budget -= line.length + 1;
+        continue;
+      }
+      const src = iframe[2] || "";
+      const candidates = childrenOf(frame.frameId);
+      const child = candidates.find((c) => bcSameFrameUrl(c.result.url, src)) || candidates[0];
+      if (!child) {
+        out.push(indent + line);
+        continue;
+      }
+      used.add(child.frameId);
+      shown += 1;
+      const head = `${indent}${iframe[1]}- iframe (frame ${child.frameId})${src ? ": " + src : ""}:`;
+      out.push(head);
+      budget -= head.length + 1;
+      out.push(...render(child, indent + iframe[1] + "  ", depth + 1));
+    }
+    return out;
+  }
+  const lines = render(top, "", 0);
+  if (budget <= 0) lines.push("- … (snapshot dipotong, halaman dan frame-nya terlalu besar)");
+  return { snapshot: lines.join("\n"), frames: shown };
 }
 
 // One step back/forward in the tab's history.
@@ -584,14 +782,35 @@ async function bcHistoryStep(tab, method) {
 }
 
 async function bcSnapshotOf(tab) {
-  const result = await bcRunAgent(tab.id, "snapshot", {});
+  let frames;
+  try {
+    frames = await bcRunAgentAllFrames(tab.id, "snapshot", {});
+  } catch (err) {
+    if (/tidak merespons/.test(String(err && err.message))) throw err;
+    frames = [];
+  }
+  const top = frames.find((f) => f.frameId === 0);
+  if (!top) {
+    // Fall back to the top frame alone; it throws a clear error when the
+    // page is not reachable at all.
+    const result = await bcRunAgent(tab.id, "snapshot", {});
+    frames = [{ frameId: 0, result }];
+  } else if (top.result.ok === false) {
+    throw new Error(top.result.error || "Aksi di halaman gagal.");
+  }
+  const composed = frames.length > 1
+    ? bcComposeSnapshot(frames, await bcFrameTree(tab.id))
+    : { snapshot: frames[0].result.snapshot || "", frames: 1 };
+  const result = frames[0].result;
   const fresh = await chrome.tabs.get(tab.id).catch(() => tab);
-  return {
+  const out = {
     tabId: tab.id,
     url: (fresh && fresh.url) || result.url || "",
     title: (fresh && fresh.title) || result.title || "",
-    snapshot: result.snapshot || "",
+    snapshot: composed.snapshot,
   };
+  if (composed.frames > 1) out.frames = composed.frames;
+  return out;
 }
 
 // After click/type the page may navigate; wait briefly, then hand
@@ -612,6 +831,116 @@ async function bcSnapshotAfterAction(tab) {
       snapshotError: String((err && err.message) || err),
     };
   }
+}
+
+const BC_CLICK_BUTTONS = new Set(["left", "right", "middle"]);
+const BC_MODIFIERS = new Set(["Alt", "Control", "Meta", "Shift"]);
+
+// Validated click options; unknown values are refused instead of ignored.
+function bcClickOptions(params) {
+  const options = {};
+  if (params.button !== undefined) {
+    if (!BC_CLICK_BUTTONS.has(params.button)) throw new Error("button harus left, right, atau middle.");
+    options.button = params.button;
+  }
+  if (params.clickCount !== undefined) {
+    if (params.clickCount !== 1 && params.clickCount !== 2) throw new Error("clickCount harus 1 atau 2.");
+    options.clickCount = params.clickCount;
+  }
+  if (params.modifiers !== undefined) {
+    if (!Array.isArray(params.modifiers) || params.modifiers.some((m) => !BC_MODIFIERS.has(m))) {
+      throw new Error("modifiers hanya boleh berisi Alt, Control, Meta, dan Shift.");
+    }
+    options.modifiers = [...new Set(params.modifiers)];
+  }
+  return options;
+}
+
+// One server command: run it, note page actions (downloads that follow
+// belong to that tab), and add dialogs and opened tabs to the result.
+async function bcHandleCommand(method, params) {
+  const started = Date.now();
+  if (BC_USER_BLOCKED.has(method) && params.tabId !== undefined) bcLastAction.set(params.tabId, started);
+  const result = await bcAnnotate(method, started, await bcExecute(method, params));
+  if (BC_USER_BLOCKED.has(method) && result && result.tabId !== undefined) bcLastAction.set(result.tabId, Date.now());
+  return result;
+}
+
+// Adds what happened around an action: dialogs the page raised (and how
+// they were answered) and tabs it opened.
+async function bcAnnotate(method, since, result) {
+  if (!result || typeof result !== "object" || Array.isArray(result) || result.tabId === undefined) return result;
+  if (method === "tabs.list") return result;
+  const dialogs = bcTakeDialogs(result.tabId);
+  if (dialogs.length) result.dialogs = dialogs;
+  const opened = bcOpenedSince(result.tabId, since);
+  if (opened.length && !result.opened) {
+    result.opened = await Promise.all(opened.map(async (entry) => {
+      const tab = await chrome.tabs.get(entry.tabId).catch(() => null);
+      return tab ? bcTabInfo(tab) : { tabId: entry.tabId };
+    }));
+  }
+  return result;
+}
+
+// Downloads started by tabs Toolsmith drives. DownloadItem has no tab,
+// so a download belongs to a Toolsmith tab when it starts within 10 s of
+// an action there. Only names, host, state and size are reported.
+const BC_DOWNLOAD_WINDOW_MS = 10_000;
+const bcLastAction = new Map(); // tabId -> time of the last page action
+const bcDownloadOwners = new Map(); // downloadId -> { tabId, at }
+let bcDownloadsWatched = false;
+
+function bcWatchDownloads() {
+  if (bcDownloadsWatched || !chrome.downloads || !chrome.downloads.onCreated) return;
+  bcDownloadsWatched = true;
+  chrome.downloads.onCreated.addListener((item) => {
+    const now = Date.now();
+    let owner = null;
+    for (const [tabId, at] of bcLastAction) {
+      if (now - at <= BC_DOWNLOAD_WINDOW_MS && (!owner || at > owner.at)) owner = { tabId, at };
+    }
+    if (!owner) return;
+    bcDownloadOwners.set(item.id, { tabId: owner.tabId, at: now });
+    if (bcDownloadOwners.size > 100) bcDownloadOwners.delete(bcDownloadOwners.keys().next().value);
+  });
+}
+
+function bcHostOf(url) {
+  try { return new URL(url).hostname; } catch { return ""; }
+}
+
+async function bcListDownloads(since) {
+  const out = [];
+  for (const [id, owner] of bcDownloadOwners) {
+    if (owner.at < since) continue;
+    const [item] = await chrome.downloads.search({ id }).catch(() => []);
+    if (!item) continue;
+    out.push({
+      id,
+      tabId: owner.tabId,
+      filename: String(item.filename || "").split(/[\\/]/).pop() || "",
+      host: bcHostOf(item.finalUrl || item.url || ""),
+      state: item.state,
+      bytesReceived: item.bytesReceived,
+      totalBytes: item.totalBytes,
+      mime: item.mime || "",
+      startedAt: owner.at,
+      ...(item.error ? { error: item.error } : {}),
+    });
+  }
+  return out.sort((a, b) => b.startedAt - a.startedAt);
+}
+
+if (chrome.permissions && chrome.permissions.onAdded && chrome.permissions.onAdded.addListener) {
+  chrome.permissions.onAdded.addListener(() => bcWatchDownloads());
+}
+bcWatchDownloads();
+
+// Tabs and popup windows opened by tabs Toolsmith drives.
+const bcOpened = []; // { tabId, openerTabId, at }
+function bcOpenedSince(openerTabId, since) {
+  return bcOpened.filter((entry) => entry.openerTabId === openerTabId && entry.at >= since);
 }
 
 async function bcExecute(method, params) {
@@ -676,9 +1005,33 @@ async function bcExecute(method, params) {
       await bcAttachTab(tab);
       await bcOverlay(tab.id, "point", { ref: params.ref });
       await bcOverlay(tab.id, "click-fx");
-      const clicked = await bcRunAgent(tab.id, "click", { ref: params.ref });
+      const clicked = await bcRunAgent(tab.id, "click", { ref: params.ref, ...bcClickOptions(params) });
       const after = await bcSnapshotAfterAction(tab);
       return clicked.hint ? { ...after, hint: clicked.hint } : after;
+    }
+    case "hover": {
+      if (!params.ref) throw new Error("hover membutuhkan ref dari snapshot.");
+      const tab = await bcResolveTab(params.tabId);
+      await bcAssertToolsmithMayAct(method, tab);
+      await bcAttachTab(tab);
+      await bcOverlay(tab.id, "point", { ref: params.ref });
+      await bcRunAgent(tab.id, "hover", { ref: params.ref });
+      return bcSnapshotAfterAction(tab);
+    }
+    case "drag": {
+      if (!params.from || !params.to) throw new Error("drag membutuhkan ref from dan to dari snapshot.");
+      const tab = await bcResolveTab(params.tabId);
+      await bcAssertToolsmithMayAct(method, tab);
+      await bcAttachTab(tab);
+      await bcOverlay(tab.id, "point", { ref: params.from });
+      const payload = { from: params.from, to: params.to };
+      if (Number.isFinite(params.offsetX) && Number.isFinite(params.offsetY)) {
+        payload.offsetX = params.offsetX;
+        payload.offsetY = params.offsetY;
+      }
+      const dragged = await bcRunAgent(tab.id, "drag", payload);
+      const after = await bcSnapshotAfterAction(tab);
+      return { ...after, dragMode: dragged.mode, ...(dragged.hint ? { hint: dragged.hint } : {}) };
     }
     case "type": {
       if (!params.ref) throw new Error("type membutuhkan ref dari snapshot.");
@@ -781,13 +1134,74 @@ async function bcExecute(method, params) {
       const after = await bcSnapshotAfterAction(tab);
       return { ...after, selected: result.selected };
     }
+    case "upload": {
+      if (!params.ref) throw new Error("upload membutuhkan ref dari snapshot.");
+      if (!params.expectedHost) throw new Error("upload membutuhkan expectedHost.");
+      const files = Array.isArray(params.files) ? params.files : [];
+      if (!files.length || files.length > 10) throw new Error("upload membutuhkan 1 sampai 10 file.");
+      const tab = await bcResolveTab(params.tabId);
+      await bcAssertToolsmithMayAct(method, tab);
+      await bcAttachTab(tab);
+      await bcOverlay(tab.id, "point", { ref: params.ref });
+      const uploaded = await bcRunAgent(tab.id, "upload", { ref: params.ref, expectedHost: String(params.expectedHost), files });
+      const after = await bcSnapshotAfterAction(tab);
+      return { ...after, uploaded: uploaded.files, uploadMode: uploaded.mode };
+    }
+    case "downloads": {
+      if (!chrome.downloads || !chrome.downloads.search) {
+        throw new Error("Izin unduhan belum diberikan. Buka Pengaturan Toolsmith → Server → Kontrol browser, lalu tekan Berikan izin.");
+      }
+      bcWatchDownloads();
+      if (params.action === "wait") {
+        const timeoutMs = Math.max(100, Math.min(Number(params.timeoutMs) || 15_000, BROWSER_WAIT_CAP_MS));
+        const started = Date.now();
+        for (;;) {
+          const list = await bcListDownloads(started - 10_000);
+          const done = list.find((d) => d.state === "complete" || d.state === "interrupted");
+          const waitedMs = Date.now() - started;
+          if (done) return { met: true, waitedMs, download: done };
+          if (waitedMs >= timeoutMs) return { met: false, timedOut: true, waitedMs, inProgress: list };
+          await bcSleep(250);
+        }
+      }
+      return { downloads: await bcListDownloads(0) };
+    }
+    case "dialog": {
+      if (params.action !== "accept" && params.action !== "dismiss") {
+        throw new Error("dialog membutuhkan action accept atau dismiss.");
+      }
+      const tab = await bcResolveTab(params.tabId);
+      await bcAssertToolsmithMayAct(method, tab);
+      await bcAttachTab(tab);
+      const payload = { action: params.action };
+      if (params.action === "accept" && params.promptText !== undefined && params.promptText !== null) {
+        payload.promptText = String(params.promptText).slice(0, 2000);
+      }
+      await bcRunAgent(tab.id, "dialog-next", payload);
+      return { tabId: tab.id, nextDialog: params.action, ...(payload.promptText !== undefined ? { promptText: payload.promptText } : {}) };
+    }
     case "wait_for": {
-      if (!params.text && !params.textGone && !params.selector) {
-        throw new Error("wait_for membutuhkan text, textGone, atau selector.");
+      if (!params.text && !params.textGone && !params.selector && !params.newTab) {
+        throw new Error("wait_for membutuhkan text, textGone, selector, atau newTab.");
       }
       const tab = await bcResolveTab(params.tabId);
       await bcAttachTab(tab);
       const timeoutMs = Math.max(100, Math.min(Number(params.timeoutMs) || 10_000, BROWSER_WAIT_CAP_MS));
+      if (params.newTab) {
+        const started = Date.now();
+        for (;;) {
+          const opened = bcOpenedSince(tab.id, started - 1000);
+          const waitedMs = Date.now() - started;
+          if (opened.length) {
+            const latest = await chrome.tabs.get(opened[opened.length - 1].tabId).catch(() => null);
+            if (latest) await bcWaitForLoad(latest.id, Math.max(0, timeoutMs - waitedMs));
+            const fresh = latest ? await chrome.tabs.get(latest.id).catch(() => latest) : null;
+            return { tabId: tab.id, met: true, waitedMs: Date.now() - started, newTab: fresh ? bcTabInfo(fresh) : null };
+          }
+          if (waitedMs >= timeoutMs) return { tabId: tab.id, met: false, timedOut: true, waitedMs };
+          await bcSleep(250);
+        }
+      }
       const condition = { text: params.text, textGone: params.textGone, selector: params.selector };
       const started = Date.now();
       for (;;) {
@@ -899,6 +1313,69 @@ function toolsmithPageAgent(action, payload) {
   }
   function hasAttr(el, name) {
     return el.hasAttribute ? el.hasAttribute(name) : attr(el, name) !== null;
+  }
+
+  // ---- Shadow DOM: walk the tree as it is rendered ---------------------
+  // A shadow host shows its shadow root, and light-DOM children appear only
+  // where a <slot> places them. chrome.dom also opens closed roots when
+  // the agent runs as a content script.
+  function shadowRootOf(el) {
+    if (!el) return null;
+    if (el.shadowRoot) return el.shadowRoot;
+    try {
+      if (typeof chrome !== "undefined" && chrome && chrome.dom && chrome.dom.openOrClosedShadowRoot) {
+        return chrome.dom.openOrClosedShadowRoot(el) || null;
+      }
+    } catch (e) { /* not a host */ }
+    return null;
+  }
+  function renderedChildren(el) {
+    var root = shadowRootOf(el);
+    if (root) return root.children || [];
+    if (tagOf(el) === "slot" && el.assignedElements) {
+      var assigned = el.assignedElements({ flatten: true });
+      if (assigned.length) return assigned;
+    }
+    return el.children || [];
+  }
+  function renderedChildNodes(node) {
+    var root = node.nodeType === 1 ? shadowRootOf(node) : null;
+    if (root) return root.childNodes || [];
+    if (node.nodeType === 1 && tagOf(node) === "slot" && node.assignedNodes) {
+      var assigned = node.assignedNodes({ flatten: true });
+      if (assigned.length) return assigned;
+    }
+    return node.childNodes || [];
+  }
+  // Every shadow root under `start`, nested ones included.
+  function shadowRootsUnder(start) {
+    var roots = [];
+    function scan(node) {
+      var children = node.children || [];
+      for (var i = 0; i < children.length; i++) {
+        var child = children[i];
+        var root = shadowRootOf(child);
+        if (root) {
+          roots.push(root);
+          scan(root);
+        }
+        scan(child);
+      }
+    }
+    if (start) scan(start);
+    return roots;
+  }
+  // querySelectorAll that also looks inside shadow roots.
+  function deepQueryAll(selector) {
+    var found = Array.prototype.slice.call(document.querySelectorAll(selector));
+    shadowRootsUnder(document.documentElement).forEach(function (root) {
+      found = found.concat(Array.prototype.slice.call(root.querySelectorAll(selector)));
+    });
+    return found;
+  }
+  function isAttached(el) {
+    if (el.isConnected !== undefined) return el.isConnected;
+    return !(document.contains && !document.contains(el));
   }
 
   function isHidden(el) {
@@ -1120,7 +1597,7 @@ function toolsmithPageAgent(action, payload) {
 
     function directText(el) {
       var parts = [];
-      var nodes = el.childNodes || [];
+      var nodes = renderedChildNodes(el);
       for (var i = 0; i < nodes.length; i++) {
         if (nodes[i].nodeType === 3) parts.push(nodes[i].textContent || "");
       }
@@ -1128,7 +1605,7 @@ function toolsmithPageAgent(action, payload) {
     }
 
     function hasInteractiveDescendant(el) {
-      var children = el.children || [];
+      var children = renderedChildren(el);
       for (var i = 0; i < children.length; i++) {
         var child = children[i];
         if (isHidden(child)) continue;
@@ -1156,7 +1633,9 @@ function toolsmithPageAgent(action, payload) {
       var pad = indent(depth);
 
       if (tag === "iframe") {
-        push(pad + "- iframe" + (attr(el, "src") ? ": " + cap(attr(el, "src"), 160) : ""));
+        // The resolved URL lets the background match this line to its frame.
+        var frameUrl = hasAttr(el, "srcdoc") ? "about:srcdoc" : (el.src || attr(el, "src") || "");
+        push(pad + "- iframe" + (frameUrl ? ": " + cap(frameUrl, 300) : ""));
         return;
       }
 
@@ -1227,7 +1706,7 @@ function toolsmithPageAgent(action, payload) {
         }
       }
 
-      var children = el.children || [];
+      var children = renderedChildren(el);
       for (var j = 0; j < children.length; j++) {
         visit(children[j], childDepth);
         if (truncated) return;
@@ -1236,7 +1715,7 @@ function toolsmithPageAgent(action, payload) {
 
     var root = document.body || document.documentElement;
     if (root) {
-      var top = root.children || [];
+      var top = renderedChildren(root);
       for (var k = 0; k < top.length; k++) {
         visit(top[k], 0);
         if (truncated) break;
@@ -1263,7 +1742,7 @@ function toolsmithPageAgent(action, payload) {
   function elementForRef(ref) {
     var refs = window.__toolsmithRefs || {};
     var el = refs[ref];
-    if (!el || (document.contains && !document.contains(el))) {
+    if (!el || !isAttached(el)) {
       throw new Error(
         "Ref " + ref + " sudah tidak valid (halaman mungkin berubah). " +
           "Ambil snapshot lagi lalu pakai ref yang baru.",
@@ -1275,11 +1754,57 @@ function toolsmithPageAgent(action, payload) {
   function dispatch(el, event) {
     if (el.dispatchEvent) el.dispatchEvent(event);
   }
-  function mouseEvent(type) {
+  var MOUSE_BUTTONS = { left: 0, middle: 1, right: 2 };
+  var BUTTONS_MASK = { 0: 1, 1: 4, 2: 2 };
+  var NON_BUBBLING = { mouseenter: 1, mouseleave: 1, pointerenter: 1, pointerleave: 1 };
+  // o: { button, buttons, x, y, detail, modifiers: [..], relatedTarget }
+  function mouseEvent(type, o) {
+    o = o || {};
+    var mods = o.modifiers || [];
     var Ctor = typeof PointerEvent !== "undefined" && type.indexOf("pointer") === 0
       ? PointerEvent
       : MouseEvent;
-    return new Ctor(type, { bubbles: true, cancelable: true, view: window, button: 0 });
+    var init = {
+      bubbles: !NON_BUBBLING[type],
+      cancelable: !NON_BUBBLING[type],
+      composed: true,
+      view: window,
+      button: o.button || 0,
+      buttons: o.buttons || 0,
+      clientX: o.x || 0,
+      clientY: o.y || 0,
+      detail: o.detail || 0,
+      altKey: mods.indexOf("Alt") >= 0,
+      ctrlKey: mods.indexOf("Control") >= 0,
+      metaKey: mods.indexOf("Meta") >= 0,
+      shiftKey: mods.indexOf("Shift") >= 0,
+      relatedTarget: o.relatedTarget || null,
+    };
+    if (Ctor !== MouseEvent) {
+      init.pointerId = 1;
+      init.pointerType = "mouse";
+      init.isPrimary = true;
+    }
+    return new Ctor(type, init);
+  }
+  function centerOf(el) {
+    var r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+    if (!r) return { x: 0, y: 0 };
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+  }
+  function scrollToCenter(el) {
+    if (!el.scrollIntoView) return;
+    try {
+      el.scrollIntoView({ block: "center", inline: "center" });
+    } catch (e) {
+      el.scrollIntoView();
+    }
+  }
+  function nextFrame() {
+    return new Promise(function (resolve) {
+      if (typeof requestAnimationFrame === "function") requestAnimationFrame(function () { resolve(); });
+      else setTimeout(resolve, 16);
+    });
   }
   function keyEvent(type, key, code, keyCode) {
     return new KeyboardEvent(type, {
@@ -1287,9 +1812,9 @@ function toolsmithPageAgent(action, payload) {
     });
   }
 
-  function clickRef(ref) {
+  function clickRef(ref, opts) {
     var el = elementForRef(ref);
-    pressElement(el);
+    pressElement(el, opts);
     if (tagOf(el) === "select") {
       var names = [];
       for (var i = 0; i < (el.options || []).length && i < 50; i++) names.push(collapse(el.options[i].textContent));
@@ -1302,25 +1827,185 @@ function toolsmithPageAgent(action, payload) {
     return { ok: true };
   }
 
-  function pressElement(el) {
-    if (el.scrollIntoView) {
-      try {
-        el.scrollIntoView({ block: "center", inline: "center" });
-      } catch (e) {
-        el.scrollIntoView();
-      }
-    }
+  // opts: { button: "left" | "right" | "middle", clickCount: 1 | 2, modifiers: [] }
+  function pressElement(el, opts) {
+    opts = opts || {};
+    scrollToCenter(el);
     if (el.focus) {
       try {
         el.focus();
       } catch (e) { /* not focusable */ }
     }
-    dispatch(el, mouseEvent("pointerdown"));
-    dispatch(el, mouseEvent("mousedown"));
-    dispatch(el, mouseEvent("pointerup"));
-    dispatch(el, mouseEvent("mouseup"));
-    if (el.click) el.click();
-    else dispatch(el, mouseEvent("click"));
+    var button = MOUSE_BUTTONS[opts.button] || 0;
+    var count = opts.clickCount === 2 ? 2 : 1;
+    var mods = opts.modifiers || [];
+    var at = centerOf(el);
+    for (var n = 1; n <= count; n++) {
+      var base = { button: button, x: at.x, y: at.y, detail: n, modifiers: mods };
+      var down = { button: button, buttons: BUTTONS_MASK[button], x: at.x, y: at.y, detail: n, modifiers: mods };
+      dispatch(el, mouseEvent("pointerdown", down));
+      dispatch(el, mouseEvent("mousedown", down));
+      dispatch(el, mouseEvent("pointerup", base));
+      dispatch(el, mouseEvent("mouseup", base));
+      if (button === 2) {
+        dispatch(el, mouseEvent("contextmenu", base));
+      } else if (button === 1) {
+        dispatch(el, mouseEvent("auxclick", base));
+      } else if (el.click && !mods.length && n === 1) {
+        // el.click() keeps the browser's own activation (links, checkboxes).
+        el.click();
+      } else {
+        dispatch(el, mouseEvent("click", base));
+      }
+    }
+    if (count === 2 && button === 0) {
+      dispatch(el, mouseEvent("dblclick", { x: at.x, y: at.y, detail: 2, modifiers: mods }));
+    }
+  }
+
+  // ---- upload: files into <input type=file> or a drop zone ---------------
+  function uploadFiles(p) {
+    var loc = window.location || {};
+    var host = String(loc.hostname || "").toLowerCase().replace(/^www\./, "");
+    var expected = String(p.expectedHost || "").toLowerCase();
+    if (!expected || (host !== expected && host.slice(-(expected.length + 1)) !== "." + expected)) {
+      throw new Error("Halaman ini ada di " + (host || "alamat tanpa host") + ", bukan " + expected + ", jadi file tidak diunggah.");
+    }
+    if (typeof DataTransfer === "undefined" || typeof File === "undefined") throw new Error("Browser ini tidak mendukung pengisian file.");
+    var el = elementForRef(p.ref);
+    var list = p.files || [];
+    var data = new DataTransfer();
+    for (var i = 0; i < list.length; i++) {
+      var raw = atob(String(list[i].data || ""));
+      var bytes = new Uint8Array(raw.length);
+      for (var b = 0; b < raw.length; b++) bytes[b] = raw.charCodeAt(b);
+      data.items.add(new File([bytes], String(list[i].name || "file"), { type: String(list[i].mimeType || "") }));
+    }
+    var names = list.map(function (f) { return String(f.name || "file"); });
+    // Drop zones usually wrap a hidden <input type=file>: fill that.
+    if (!(tagOf(el) === "input" && inputType(el) === "file")) {
+      var inner = el.querySelector ? el.querySelector("input[type=file]") : null;
+      var shadow = !inner ? shadowRootOf(el) : null;
+      if (shadow) inner = shadow.querySelector("input[type=file]");
+      if (inner) el = inner;
+    }
+    if (tagOf(el) === "input" && inputType(el) === "file") {
+      if (el.disabled) throw new Error("Input file ini sedang nonaktif.");
+      if (list.length > 1 && !el.multiple) throw new Error("Input file ini hanya menerima satu file.");
+      el.files = data.files;
+      el.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+      el.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
+      return { ok: true, mode: "input", files: names };
+    }
+    scrollToCenter(el);
+    var at = centerOf(el);
+    ["dragenter", "dragover", "drop"].forEach(function (type) {
+      dispatch(el, new DragEvent(type, {
+        bubbles: true, cancelable: true, composed: true, view: window,
+        clientX: at.x, clientY: at.y, dataTransfer: data,
+      }));
+    });
+    return { ok: true, mode: "drop", files: names };
+  }
+
+  // ---- hover -------------------------------------------------------------
+  function hoverRef(ref) {
+    var el = elementForRef(ref);
+    scrollToCenter(el);
+    var at = centerOf(el);
+    var prev = window.__toolsmithHovered;
+    if (prev && prev !== el && isAttached(prev)) {
+      var out = { x: at.x, y: at.y, relatedTarget: el };
+      dispatch(prev, mouseEvent("pointerout", out));
+      dispatch(prev, mouseEvent("pointerleave", out));
+      dispatch(prev, mouseEvent("mouseout", out));
+      dispatch(prev, mouseEvent("mouseleave", out));
+    }
+    var into = { x: at.x, y: at.y, relatedTarget: prev && prev !== el ? prev : null };
+    dispatch(el, mouseEvent("pointerover", into));
+    dispatch(el, mouseEvent("pointerenter", into));
+    dispatch(el, mouseEvent("mouseover", into));
+    dispatch(el, mouseEvent("mouseenter", into));
+    dispatch(el, mouseEvent("pointermove", { x: at.x, y: at.y }));
+    dispatch(el, mouseEvent("mousemove", { x: at.x, y: at.y }));
+    window.__toolsmithHovered = el;
+    return { ok: true };
+  }
+
+  // ---- drag and drop -----------------------------------------------------
+  // HTML5 drag events for draggable sources, a pointer sequence otherwise.
+  // The 5 moves are fixed so drag libraries see their start threshold
+  // crossed; they are not meant to imitate a hand.
+  var DRAG_STEPS = 5;
+  function elementAt(x, y, fallback) {
+    var hit = document.elementFromPoint ? document.elementFromPoint(x, y) : null;
+    var guard = 0;
+    while (hit && guard++ < 10) {
+      var root = shadowRootOf(hit);
+      var inner = root && root.elementFromPoint ? root.elementFromPoint(x, y) : null;
+      if (!inner || inner === hit) break;
+      hit = inner;
+    }
+    return hit || fallback;
+  }
+  async function dragRefs(p) {
+    var src = elementForRef(p.from);
+    var dst = elementForRef(p.to);
+    if (src === dst) throw new Error("Sumber dan tujuan drag adalah elemen yang sama.");
+    scrollToCenter(src);
+    if (dst.scrollIntoView) {
+      try { dst.scrollIntoView({ block: "nearest", inline: "nearest" }); } catch (e) { /* keep position */ }
+    }
+    await nextFrame();
+    var from = centerOf(src);
+    var box = dst.getBoundingClientRect();
+    var hasOffset = typeof p.offsetX === "number" && typeof p.offsetY === "number";
+    var to = hasOffset ? { x: box.left + p.offsetX, y: box.top + p.offsetY } : centerOf(dst);
+
+    if (src.draggable && typeof DragEvent !== "undefined" && typeof DataTransfer !== "undefined") {
+      var data = new DataTransfer();
+      var dragEvent = function (type, at, target) {
+        var ev = new DragEvent(type, {
+          bubbles: true, cancelable: true, composed: true, view: window,
+          clientX: at.x, clientY: at.y, dataTransfer: data,
+        });
+        dispatch(target, ev);
+        return ev;
+      };
+      dispatch(src, mouseEvent("pointerdown", { buttons: 1, x: from.x, y: from.y }));
+      dispatch(src, mouseEvent("mousedown", { buttons: 1, x: from.x, y: from.y }));
+      var start = dragEvent("dragstart", from, src);
+      if (start.defaultPrevented) return { ok: true, mode: "html5", dropped: false, hint: "Halaman membatalkan dragstart." };
+      await nextFrame();
+      var over = elementAt(to.x, to.y, dst);
+      dragEvent("dragenter", to, over);
+      dragEvent("dragover", to, over);
+      await nextFrame();
+      var drop = dragEvent("drop", to, over);
+      dragEvent("dragend", to, src);
+      return { ok: true, mode: "html5", dropped: drop.defaultPrevented };
+    }
+
+    var down = { buttons: 1, x: from.x, y: from.y };
+    dispatch(src, mouseEvent("pointerdown", down));
+    dispatch(src, mouseEvent("mousedown", down));
+    await nextFrame();
+    for (var i = 1; i <= DRAG_STEPS; i++) {
+      var at = {
+        buttons: 1,
+        x: from.x + (to.x - from.x) * i / DRAG_STEPS,
+        y: from.y + (to.y - from.y) * i / DRAG_STEPS,
+      };
+      var under = elementAt(at.x, at.y, dst);
+      dispatch(under, mouseEvent("pointermove", at));
+      dispatch(under, mouseEvent("mousemove", at));
+      await nextFrame();
+    }
+    var end = elementAt(to.x, to.y, dst);
+    dispatch(end, mouseEvent("pointerup", { x: to.x, y: to.y }));
+    dispatch(end, mouseEvent("mouseup", { x: to.x, y: to.y }));
+    await nextFrame();
+    return { ok: true, mode: "pointer" };
   }
 
   // Native value setter so frameworks (React) see the change.
@@ -1678,6 +2363,12 @@ function toolsmithPageAgent(action, payload) {
   function fillCredential(p) {
     // Re-check here too: the page may have navigated since the tab check.
     if (!hostAllowed(p.domains)) throw new Error("Halaman sudah berpindah ke domain yang tidak diizinkan untuk akun ini.");
+    // The tab is checked for HTTPS; a frame inside it is checked here.
+    var frameLoc = window.location || {};
+    var frameProtocol = String(frameLoc.protocol || (String(frameLoc.href || "").match(/^([a-z][a-z0-9+.-]*:)/i) || [])[1] || "").toLowerCase();
+    if (frameProtocol !== "https:") {
+      throw new Error("Akun hanya diisi di halaman HTTPS. Frame ini memakai " + (frameProtocol.replace(":", "") || "protokol tidak dikenal") + ".");
+    }
     var passwordEl = elementForRef(p.ref);
     if (tagOf(passwordEl) !== "input" || inputType(passwordEl) !== "password") {
       throw new Error("Ref " + p.ref + " bukan kolom password. Pakai ref kolom bertanda [password] dari snapshot.");
@@ -1886,12 +2577,19 @@ function toolsmithPageAgent(action, payload) {
   // ---- wait_for (one check; the caller polls) --------------------------
   function waitCheck(p) {
     var text = document.body ? collapse(document.body.innerText || document.body.textContent || "").toLowerCase() : "";
+    shadowRootsUnder(document.body).forEach(function (shadow) {
+      var parts = renderedChildren(shadow);
+      for (var s = 0; s < parts.length; s++) {
+        if (tagOf(parts[s]) === "style" || tagOf(parts[s]) === "script") continue;
+        text += " " + collapse(parts[s].innerText || parts[s].textContent || "").toLowerCase();
+      }
+    });
     if (p.text && text.indexOf(collapse(p.text).toLowerCase()) < 0) return { ok: true, met: false };
     if (p.textGone && text.indexOf(collapse(p.textGone).toLowerCase()) >= 0) return { ok: true, met: false };
     if (p.selector) {
       var found;
       try {
-        found = document.querySelectorAll(p.selector);
+        found = deepQueryAll(p.selector);
       } catch (e) {
         throw new Error("Selector CSS tidak valid: " + p.selector);
       }
@@ -1988,7 +2686,7 @@ function toolsmithPageAgent(action, payload) {
       }
       var block = BLOCK[tag] || tag === "li";
       if (block) flush();
-      var kids = node.childNodes || [];
+      var kids = renderedChildNodes(node);
       for (var i = 0; i < kids.length; i++) {
         walk(kids[i], listDepth);
         if (out.join("\n").length > max * 1.2) break;
@@ -2018,7 +2716,41 @@ function toolsmithPageAgent(action, payload) {
     return value;
   }
 
-  try {
+  // ---- dialogs: talk to dialog-hook.js in the page's own world --------
+  function dialogCommand(command) {
+    if (typeof CustomEvent !== "function" || !document.addEventListener || !document.dispatchEvent) return null;
+    var reply = null;
+    function onReply(event) {
+      try { reply = JSON.parse(String(event.detail || "null")); } catch (e) { reply = null; }
+    }
+    try {
+      document.addEventListener("toolsmith:dialog-reply", onReply);
+      document.dispatchEvent(new CustomEvent("toolsmith:dialog-command", { detail: JSON.stringify(command) }));
+    } catch (e) {
+      reply = null;
+    } finally {
+      try { document.removeEventListener("toolsmith:dialog-reply", onReply); } catch (e) { /* ignore */ }
+    }
+    return reply; // null: the hook is not in this page
+  }
+  function withDialogs(result) {
+    if (!result || typeof result !== "object") return result;
+    var drained = dialogCommand({ op: "drain" });
+    if (drained && drained.dialogs && drained.dialogs.length) result.dialogs = drained.dialogs;
+    return result;
+  }
+  function dialogNext(p) {
+    var command = { op: "next", action: p.action === "accept" ? "accept" : "dismiss" };
+    if (p.promptText !== undefined) command.promptText = String(p.promptText);
+    var reply = dialogCommand(command);
+    if (!reply) throw new Error("Penangan dialog belum terpasang di halaman ini. Muat ulang halaman, lalu coba lagi.");
+    return { ok: true };
+  }
+  if (payload && payload._dialogMode) {
+    dialogCommand({ op: payload._dialogMode === "on" ? "activate" : "deactivate" });
+  }
+
+  function runAction() {
     if (action === "fill-credential") return settle(fillCredential(payload));
     if (action === "type") return settle(typeRef(payload.ref, payload.text, payload.submit));
     if (action === "snapshot") return snapshot();
@@ -2026,11 +2758,21 @@ function toolsmithPageAgent(action, payload) {
     if (action === "select") return selectAction(payload.ref, payload.values);
     if (action === "wait-check") return waitCheck(payload);
     if (action === "get-text") return getText(payload);
-    if (action === "click") return clickRef(payload.ref);
+    if (action === "click") return clickRef(payload.ref, payload);
+    if (action === "hover") return hoverRef(payload.ref);
+    if (action === "drag") return settle(dragRefs(payload));
     if (action === "press") return pressKey(payload.key);
+    if (action === "dialog-next") return dialogNext(payload);
+    if (action === "upload") return uploadFiles(payload);
     return { ok: false, error: "Aksi halaman tidak dikenal: " + action };
+  }
+
+  try {
+    var outcome = runAction();
+    if (outcome && typeof outcome.then === "function") return outcome.then(withDialogs);
+    return withDialogs(outcome);
   } catch (err) {
-    return { ok: false, error: String((err && err.message) || err) };
+    return withDialogs({ ok: false, error: String((err && err.message) || err) });
   }
 }
 
@@ -2056,7 +2798,7 @@ const BROWSER_GROUP_TITLE = "Toolsmith";
 
 // Page-changing methods a user hold blocks; reads stay allowed.
 const BC_USER_BLOCKED = new Set([
-  "navigate", "click", "type", "press_key", "tabs.close",
+  "navigate", "click", "hover", "drag", "dialog", "upload", "type", "press_key", "tabs.close",
   "back", "forward", "reload", "scroll", "select_option", "fill_credential",
 ]);
 
@@ -2067,6 +2809,11 @@ const BC_METHOD_LABELS = {
   navigate: "Membuka alamat",
   snapshot: "Membaca halaman",
   click: "Mengklik",
+  hover: "Mengarahkan kursor",
+  drag: "Menyeret elemen",
+  dialog: "Mengatur jawaban dialog",
+  upload: "Mengunggah file",
+  downloads: "Memeriksa unduhan",
   type: "Mengetik",
   press_key: "Menekan tombol",
   screenshot: "Mengambil screenshot",
@@ -2300,7 +3047,18 @@ function bcActivityDetail(method, params) {
     return `${length} karakter${params.submit ? " + kirim" : ""}`;
   }
   if (method === "press_key") return String(params.key || "");
-  if (method === "click") return params.ref ? `elemen ${params.ref}` : "";
+  if (method === "click") {
+    const how = [params.button === "right" ? "klik kanan" : params.button === "middle" ? "klik tengah" : "",
+      params.clickCount === 2 ? "klik ganda" : ""].filter(Boolean).join(", ");
+    return [params.ref ? `elemen ${params.ref}` : "", how].filter(Boolean).join(" · ");
+  }
+  if (method === "hover") return params.ref ? `elemen ${params.ref}` : "";
+  if (method === "upload") {
+    const names = (Array.isArray(params.files) ? params.files : []).map((f) => String((f && f.name) || "")).filter(Boolean);
+    return `${names.length} file${names.length ? ": " + names.slice(0, 3).join(", ") : ""}${params.expectedHost ? " ke " + params.expectedHost : ""}`;
+  }
+  if (method === "dialog") return params.action === "accept" ? "terima dialog berikutnya" : "tolak dialog berikutnya";
+  if (method === "drag") return params.from && params.to ? `${params.from} ke ${params.to}` : "";
   if (method === "scroll") {
     return [params.to ? `ke ${params.to}` : params.direction || "", params.ref ? `elemen ${params.ref}` : ""]
       .filter(Boolean).join(" · ");
@@ -2360,6 +3118,8 @@ async function bcGroupTab(tab) {
 
 async function bcOverlay(tabId, action, payload, { immediately = false } = {}) {
   if (!chrome.scripting || !chrome.scripting.executeScript) return null;
+  // The pointer lives in the top frame; it cannot point into another frame.
+  if (payload && ["ref", "from", "usernameRef"].some((key) => bcSplitRef(payload[key]).frameId)) return null;
   try {
     const results = await chrome.scripting.executeScript({
       target: { tabId },
@@ -2376,6 +3136,7 @@ async function bcOverlay(tabId, action, payload, { immediately = false } = {}) {
 async function bcAttachTab(tab, { created = false, groupId } = {}) {
   const tabs = await bcLoadTabs();
   const existing = tabs.get(tab.id);
+  if (!existing) await bcInjectDialogHook(tab.id);
   const record = existing || {
     state: "toolsmith",
     created,
@@ -2419,6 +3180,12 @@ async function bcAssertToolsmithMayAct(method, tab) {
 async function bcReleaseAllTabs() {
   const tabs = await bcLoadTabs();
   const ids = [...tabs.keys()];
+  await Promise.all(ids.map((id) => chrome.scripting && chrome.scripting.executeScript
+    ? chrome.scripting.executeScript({
+      target: { tabId: id, allFrames: true },
+      func: () => document.dispatchEvent(new CustomEvent("toolsmith:dialog-command", { detail: "{\"op\":\"deactivate\"}" })),
+    }).catch(() => {})
+    : null));
   tabs.clear();
   await bcSaveTabs();
   await Promise.all(ids.map((id) => bcOverlay(id, "hide")));
@@ -2503,6 +3270,17 @@ if (chrome.tabs && chrome.tabs.onUpdated && chrome.tabs.onUpdated.addListener) {
     record.url = (tab && tab.url) || record.url;
     await bcSaveTabs();
     await bcOverlay(tabId, "show", await bcOverlayPayload(record));
+  });
+}
+if (chrome.tabs && chrome.tabs.onCreated && chrome.tabs.onCreated.addListener) {
+  chrome.tabs.onCreated.addListener(async (tab) => {
+    if (!tab || tab.openerTabId === undefined) return;
+    const opener = await bcTabRecord(tab.openerTabId).catch(() => null);
+    if (!opener || opener.state === "user") return;
+    bcOpened.push({ tabId: tab.id, openerTabId: tab.openerTabId, at: Date.now() });
+    if (bcOpened.length > 50) bcOpened.splice(0, bcOpened.length - 50);
+    const groupId = await bcGroupTab(tab).catch(() => null);
+    await bcAttachTab(tab, { created: true, groupId }).catch(() => {});
   });
 }
 if (chrome.tabs && chrome.tabs.onRemoved && chrome.tabs.onRemoved.addListener) {

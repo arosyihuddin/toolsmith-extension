@@ -128,9 +128,11 @@ browserToggleEl.addEventListener("change", async () => {
   if (enabled) {
     // Snapshots need host access on every site, and Chrome only lets
     // captureVisibleTab run with <all_urls> (http/https patterns are not
-    // enough). Request it here so it comes from the click gesture.
+    // enough). webNavigation places iframes in the page snapshot and
+    // downloads lets the server see files its tabs download.
+    // Request both here so they come from the click gesture.
     const granted = await chrome.permissions
-      .request({ origins: ["<all_urls>"] })
+      .request({ origins: ["<all_urls>"], permissions: ["webNavigation", "downloads"] })
       .catch(() => false);
     if (!granted) {
       browserToggleEl.checked = false;

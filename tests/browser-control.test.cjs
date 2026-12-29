@@ -719,7 +719,7 @@ test("tabs.new, tabs.select, tabs.close, dan press_key", async () => {
   const created = await env.command(socket, "tabs.new", { url: "https://example.com/baru" });
   assert.equal(created.ok, true);
   assert.equal(created.result.url, "https://example.com/baru");
-  assert.equal(created.result.active, true);
+  assert.equal(created.result.active, false, "tab baru dibuka di latar belakang");
 
   const selected = await env.command(socket, "tabs.select", { tabId: 1 });
   assert.equal(selected.ok, true);
@@ -957,7 +957,7 @@ test("mematikan kontrol browser melepas semua tab", async () => {
   assert.deepEqual(env.stored.browserTabs, {});
 });
 
-test("judul grup dan overlay memakai nama client MCP, ⏳ saat bekerja lalu ✅ setelah jeda", async () => {
+test("judul grup selalu Toolsmith (bukan nama client), overlay tetap memakai nama client MCP, ⏳ saat bekerja lalu ✅ setelah jeda", async () => {
   const env = setup();
   await flush();
   const socket = await env.enableAndAuth();
@@ -969,7 +969,7 @@ test("judul grup dan overlay memakai nama client MCP, ⏳ saat bekerja lalu ✅ 
   const reply = socket.sent.find((msg) => msg.type === "result" && msg.id === "c1");
   assert.equal(reply.ok, true, reply.error);
   const tab = env.tabList.find((t) => t.id === reply.result.tabId);
-  assert.equal(env.groups.get(tab.groupId).title, "⏳ Claude");
+  assert.equal(env.groups.get(tab.groupId).title, "⏳ Toolsmith");
   const record = env.stored.browserTabs[String(tab.id)];
   assert.equal(record.client.name, "Claude");
   assert.equal(record.client.icon, "", "ikon yang tidak aman harus dibuang");
@@ -977,18 +977,36 @@ test("judul grup dan overlay memakai nama client MCP, ⏳ saat bekerja lalu ✅ 
 
   env.timers.advance(2_499);
   await flush();
-  assert.equal(env.groups.get(tab.groupId).title, "⏳ Claude");
+  assert.equal(env.groups.get(tab.groupId).title, "⏳ Toolsmith");
   env.timers.advance(1);
   await flush();
-  assert.equal(env.groups.get(tab.groupId).title, "✅ Claude");
+  assert.equal(env.groups.get(tab.groupId).title, "✅ Toolsmith");
   assert.equal(env.stored.browserTabs[String(tab.id)].status, "done");
 
   // A new command flips it back to working.
   await env.command(socket, "snapshot", { tabId: tab.id });
   assert.equal(env.stored.browserTabs[String(tab.id)].status, "working");
-  assert.equal(env.groups.get(tab.groupId).title, "⏳ Claude");
+  assert.equal(env.groups.get(tab.groupId).title, "⏳ Toolsmith");
   await flush();
   assert.equal(env.stored.browserActivity[0].client, "Claude");
+});
+
+test("tabs.new membuka tab di latar belakang, tab aktif pengguna tidak berpindah", async () => {
+  const env = setup();
+  await flush();
+  const socket = await env.enableAndAuth();
+  const before = env.tabList.find((t) => t.active);
+  const reply = await env.command(socket, "tabs.new", { url: "https://example.com/baru" });
+  assert.equal(reply.ok, true, reply.error);
+  const created = env.tabList.find((t) => t.id === reply.result.tabId);
+  assert.equal(created.active, false);
+  assert.equal(env.tabList.find((t) => t.active).id, before.id);
+
+  // Without tabId, commands go to the agent's tab, not the user's active tab.
+  const nav = await env.command(socket, "navigate", { url: "https://example.com/lanjut" });
+  assert.equal(nav.ok, true, nav.error);
+  assert.equal(nav.result.tabId, created.id);
+  assert.equal(env.tabList.find((t) => t.id === before.id).url, before.url);
 });
 
 test("back/forward/reload memakai riwayat tab dan memberi pesan jelas di ujung riwayat", async () => {

@@ -500,6 +500,14 @@ async function bcResolveTab(tabId) {
     if (!tab) throw new Error(`Tab ${tabId} tidak ditemukan.`);
     return tab;
   }
+  // No tabId: use the tab Toolsmith used last. New tabs open in the
+  // background, so the active tab is usually the user's own, not ours.
+  const records = [...(await bcLoadTabs()).entries()]
+    .sort(([, a], [, b]) => (b.usedAt || b.since || 0) - (a.usedAt || a.since || 0));
+  for (const [id] of records) {
+    const tab = await chrome.tabs.get(id).catch(() => null);
+    if (tab) return tab;
+  }
   const active = await chrome.tabs.query({ active: true, currentWindow: true });
   if (active && active[0]) return active[0];
   const anyActive = await chrome.tabs.query({ active: true });
@@ -951,7 +959,9 @@ async function bcExecute(method, params) {
     }
     case "tabs.new": {
       const url = params.url ? bcAssertNavigable(params.url) : "about:blank";
-      const tab = await chrome.tabs.create({ url, active: true });
+      // Background tab: the user's current tab keeps focus. tabs.select
+      // is the explicit way to bring an agent tab to the front.
+      const tab = await chrome.tabs.create({ url, active: false });
       const groupId = await bcGroupTab(tab);
       if (params.url) await bcWaitForLoad(tab.id, BROWSER_NAV_TIMEOUT_MS);
       const fresh = (await chrome.tabs.get(tab.id).catch(() => tab)) || tab;
@@ -2983,15 +2993,16 @@ async function bcSetWork(status) {
   await bcUpdateGroupTitles(status);
 }
 
-function bcGroupTitle(status, label) {
-  return `${status === "done" ? "✅" : "⏳"} ${label || BROWSER_GROUP_TITLE}`;
+// The group is always named "Toolsmith", whichever MCP client drives it;
+// the client name still shows in the overlay and the activity log.
+function bcGroupTitle(status) {
+  return `${status === "done" ? "✅" : "⏳"} ${BROWSER_GROUP_TITLE}`;
 }
 
 async function bcUpdateGroupTitles(status) {
   if (!chrome.tabGroups || !chrome.tabGroups.update) return;
-  const label = bcCallerLabel(bcCaller);
   await Promise.all([...bcGroups.values()].map((groupId) =>
-    chrome.tabGroups.update(groupId, { title: bcGroupTitle(status, label) }).catch(() => {})));
+    chrome.tabGroups.update(groupId, { title: bcGroupTitle(status) }).catch(() => {})));
 }
 
 function bcSessionArea() {
@@ -3107,7 +3118,7 @@ async function bcGroupTab(tab) {
       await chrome.tabGroups.update(groupId, { color: "blue" }).catch(() => {});
     }
     bcGroups.set(windowId, groupId);
-    await chrome.tabGroups.update(groupId, { title: bcGroupTitle("working", bcCallerLabel(bcCaller)) }).catch(() => {});
+    await chrome.tabGroups.update(groupId, { title: bcGroupTitle("working") }).catch(() => {});
     return groupId;
   } catch {
     return null;
@@ -3149,6 +3160,7 @@ async function bcAttachTab(tab, { created = false, groupId } = {}) {
   // The client currently issuing commands now drives this tab.
   if (bcCaller) record.client = { name: bcCallerLabel(bcCaller), icon: bcCaller.icon || "" };
   record.status = "working";
+  record.usedAt = Date.now();
   record.title = tab.title || record.title || "";
   record.url = tab.url || record.url || "";
   tabs.set(tab.id, record);

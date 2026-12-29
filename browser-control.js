@@ -423,7 +423,7 @@ async function bcRunCommand(socket, message) {
     bcSend(socket, { type: "result", id, ok: false, error });
     bcRecord(method, params, null, error);
   } finally {
-    bcEndWork();
+    bcEndWork({ immediately: method === "done" });
   }
 }
 
@@ -967,6 +967,23 @@ async function bcExecute(method, params) {
       const fresh = (await chrome.tabs.get(tab.id).catch(() => tab)) || tab;
       await bcAttachTab(fresh, { created: true, groupId });
       return bcTabInfo(fresh);
+    }
+    case "done": {
+      // The agent says the whole task is finished. With closeTabs, close
+      // every tab Toolsmith opened in one go; tabs the user already had
+      // open, or has taken over, stay.
+      const tabs = await bcLoadTabs();
+      const closed = [];
+      if (params.closeTabs) {
+        for (const [tabId, record] of [...tabs]) {
+          if (record.state !== "toolsmith" || !record.created) continue;
+          await chrome.tabs.remove(tabId).catch(() => {});
+          tabs.delete(tabId);
+          closed.push(tabId);
+        }
+        if (closed.length) await bcSaveTabs();
+      }
+      return { done: true, closed };
     }
     case "tabs.close": {
       const tab = await bcResolveTab(params.tabId);
@@ -2835,6 +2852,7 @@ const BC_METHOD_LABELS = {
   wait_for: "Menunggu halaman",
   get_text: "Membaca teks halaman",
   fill_credential: "Mengisi akun tersimpan",
+  done: "Selesai",
 };
 
 const bcGroups = new Map(); // windowId -> groupId
@@ -2843,7 +2861,10 @@ let bcLogChain = Promise.resolve();
 let bcCaller = null; // { name, title, icon } of the MCP client issuing commands
 let bcBusy = 0;
 let bcIdleTimer = null;
-const BC_IDLE_MS = 2_500; // quiet time before a tab shows "Selesai"
+// Agents call browser_done when the task ends; without it, a tab shows
+// "Selesai" after this long without browser commands. Long enough that
+// the agent thinking or using other tools between steps keeps ⏳.
+const BC_IDLE_MS = 60_000;
 const bcIconCache = new Map(); // icon src -> data URL ("" when unusable)
 
 // Untrusted server input: plain strings, capped, icons https/data only.
@@ -2968,10 +2989,15 @@ function bcBeginWork() {
   if (wasIdle) bcUpdateGroupTitles("working");
 }
 
-function bcEndWork() {
+function bcEndWork({ immediately = false } = {}) {
   bcBusy = Math.max(0, bcBusy - 1);
   if (bcBusy) return;
   if (bcIdleTimer) clearTimeout(bcIdleTimer);
+  bcIdleTimer = null;
+  if (immediately) {
+    bcSetWork("done");
+    return;
+  }
   bcIdleTimer = setTimeout(() => {
     bcIdleTimer = null;
     bcSetWork("done");
@@ -3058,6 +3084,7 @@ function bcActivityDetail(method, params) {
     return `${length} karakter${params.submit ? " + kirim" : ""}`;
   }
   if (method === "press_key") return String(params.key || "");
+  if (method === "done") return params.closeTabs ? "menutup tab Toolsmith" : "";
   if (method === "click") {
     const how = [params.button === "right" ? "klik kanan" : params.button === "middle" ? "klik tengah" : "",
       params.clickCount === 2 ? "klik ganda" : ""].filter(Boolean).join(", ");
@@ -3165,11 +3192,7 @@ async function bcAttachTab(tab, { created = false, groupId } = {}) {
   record.url = tab.url || record.url || "";
   tabs.set(tab.id, record);
   await bcSaveTabs();
-  await bcOverlay(tab.id, "show", {
-    state: record.state,
-    status: record.status,
-    client: await bcClientForOverlay(record),
-  });
+  await bcOverlay(tab.id, "show", await bcOverlayPayload(record));
   return record;
 }
 
@@ -3211,6 +3234,7 @@ async function bcHandleMessage(message, sender) {
     const record = tabs.get(tabId);
     if (!record) return { ok: false, error: "Tab ini tidak sedang dikendalikan." };
     record.state = message.taken ? "user" : "toolsmith";
+    if (message.taken) record.barMini = false; // each takeover starts with the full bar
     await bcSaveTabs();
     await bcLogActivity({
       method: message.taken ? "user.takeover" : "user.release",
@@ -3224,6 +3248,21 @@ async function bcHandleMessage(message, sender) {
       ok: true,
     });
     return { ok: true, state: record.state, server: record.server };
+  }
+  if (message.type === "toolsmith:browserBar" && tabId !== undefined) {
+    const tabs = await bcLoadTabs();
+    const record = tabs.get(tabId);
+    if (!record) return { ok: false, error: "Tab ini tidak sedang dikendalikan." };
+    if (typeof message.mini === "boolean") {
+      record.barMini = message.mini;
+      await bcSaveTabs();
+    }
+    const pos = message.pos;
+    if (pos && Number.isFinite(pos.x) && Number.isFinite(pos.y)) {
+      const clamp = (value) => Math.min(1, Math.max(0, value));
+      await chrome.storage.local.set({ [BROWSER_BAR_POS_KEY]: { x: clamp(pos.x), y: clamp(pos.y) } }).catch(() => {});
+    }
+    return { ok: true, mini: Boolean(record.barMini) };
   }
   if (message.type === "toolsmith:browserTabState" && tabId !== undefined) {
     const record = await bcTabRecord(tabId);
@@ -3249,7 +3288,21 @@ async function bcHandleMessage(message, sender) {
 const bcRestoreLoops = new Map(); // tabId -> loop token
 
 async function bcOverlayPayload(record) {
-  return { state: record.state, status: record.status || "done", client: await bcClientForOverlay(record) };
+  return {
+    state: record.state,
+    status: record.status || "done",
+    client: await bcClientForOverlay(record),
+    bar: { mini: Boolean(record.barMini), pos: await bcLoadBarPos() },
+  };
+}
+
+// Where the user dragged the "Kamu mengendalikan tab ini" bar, as a
+// fraction of the viewport; shared by every tab.
+const BROWSER_BAR_POS_KEY = "browserUserbarPos";
+async function bcLoadBarPos() {
+  const stored = await chrome.storage.local.get({ [BROWSER_BAR_POS_KEY]: null }).catch(() => ({}));
+  const pos = stored && stored[BROWSER_BAR_POS_KEY];
+  return pos && Number.isFinite(pos.x) && Number.isFinite(pos.y) ? pos : null;
 }
 
 async function bcRestoreWhileLoading(tabId) {
@@ -3383,10 +3436,21 @@ function toolsmithOverlay(action, payload) {
       ".cursor .tag{position:absolute;left:18px;top:18px;padding:2px 7px;border-radius:6px;background:" + BLUE + ";color:#fff;font-size:11px;font-weight:600;white-space:nowrap}" +
       ".ripple{position:fixed;width:34px;height:34px;margin:-17px 0 0 -17px;border-radius:50%;border:2px solid " + BLUE + ";animation:ripple .5s ease-out forwards}" +
       "@keyframes ripple{from{transform:scale(.3);opacity:1}to{transform:scale(1.6);opacity:0}}" +
-      ".userbar{position:fixed;left:50%;bottom:16px;transform:translateX(-50%);display:flex;align-items:center;gap:10px;padding:6px 6px 6px 12px;border-radius:999px;" +
+      ".userbar{position:fixed;left:50%;bottom:16px;transform:translateX(-50%);display:flex;align-items:center;gap:8px;padding:6px 6px 6px 6px;border-radius:999px;" +
       "background:rgba(20,20,22,.94);color:#f5f5f5;font-size:12.5px;border:1px solid rgba(255,255,255,.14);box-shadow:0 10px 24px rgba(0,0,0,.35);pointer-events:auto;white-space:nowrap}" +
       ".userbar button{all:unset;cursor:pointer;padding:4px 10px;border-radius:999px;background:#fafafa;color:#171717;font-weight:600;font-size:12px}" +
       ".userbar button:hover{background:#e5e5e5}" +
+      ".userbar .grip{cursor:grab;color:#71717a;font-size:14px;line-height:1;padding:3px 3px;border-radius:6px;user-select:none;touch-action:none}" +
+      ".userbar .grip:hover{color:#d4d4d8;background:rgba(255,255,255,.08)}" +
+      ".userbar .x{background:transparent;color:#a1a1aa;padding:0;width:22px;height:22px;display:grid;place-items:center;font-size:15px;font-weight:400;line-height:1}" +
+      ".userbar .x:hover{background:rgba(255,255,255,.1);color:#fff}" +
+      ".mini{all:unset;display:none;position:fixed;left:50%;bottom:16px;transform:translateX(-50%);width:30px;height:30px;border-radius:50%;place-items:center;" +
+      "background:" + BLUE + ";color:#fff;font-size:13px;font-weight:700;cursor:pointer;pointer-events:auto;touch-action:none;user-select:none;" +
+      "border:1px solid rgba(255,255,255,.35);box-shadow:0 6px 16px rgba(0,0,0,.35);opacity:.85}" +
+      ".mini:hover{opacity:1}" +
+      ".dragging,.dragging *{cursor:grabbing!important}" +
+      "[data-mode=user][data-bar=mini] .userbar{display:none}" +
+      "[data-mode=user][data-bar=mini] .mini{display:grid}" +
       "[data-mode=user] .frame,[data-mode=user] .tab,[data-mode=user] .cursor{display:none}" +
       "[data-mode=toolsmith] .userbar{display:none}" +
       "@media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}.frame .spread{display:none}}";
@@ -3420,12 +3484,21 @@ function toolsmithOverlay(action, payload) {
     cursor.appendChild(tag);
     var hint = el("div", "hint", "Klik untuk mengendalikan");
     var userbar = el("div", "userbar");
+    var grip = el("span", "grip", "⠿");
+    grip.title = "Geser";
     var userText = el("span", "", "Kamu mengendalikan tab ini");
     var giveBack = el("button", "");
     giveBack.type = "button";
-    userbar.append(userText, giveBack);
+    var shrink = el("button", "x", "×");
+    shrink.type = "button";
+    shrink.title = "Kecilkan (tab tetap kamu kendalikan)";
+    userbar.append(grip, userText, giveBack, shrink);
+    // Collapsed userbar: a small dot that can be dragged, click to expand.
+    var mini = el("button", "mini", "T");
+    mini.type = "button";
+    mini.title = "Kamu mengendalikan tab ini. Klik untuk menampilkan tombol kembalikan.";
 
-    wrap.append(frame, tab, cursor, hint, userbar);
+    wrap.append(frame, tab, cursor, hint, userbar, mini);
     root.append(style, wrap);
     (document.body || document.documentElement).appendChild(host);
 
@@ -3441,7 +3514,8 @@ function toolsmithOverlay(action, payload) {
     var s = {
       view: viewSize,
       host: host, wrap: wrap, tab: tab, avatar: avatar, name: name, status: status,
-      cursor: cursor, tag: tag, hint: hint, giveBack: giveBack,
+      cursor: cursor, tag: tag, hint: hint, giveBack: giveBack, userbar: userbar, mini: mini,
+      barMini: false, barPos: null,
       paths: { spread: spread, halo: halo, fill: fill, line: line },
       mode: "toolsmith", work: "working", client: { name: "Toolsmith", icon: "" },
       x: Math.round(window.innerWidth / 2), y: Math.round(window.innerHeight * 0.75), hintTimer: 0,
@@ -3508,6 +3582,86 @@ function toolsmithOverlay(action, payload) {
       s.setMode("toolsmith");
       send(false);
     });
+
+    // The userbar (and its collapsed dot) can be dragged anywhere and
+    // collapsed. Position is shared by every tab; collapsed is per tab.
+    function sendBar(bar) {
+      try {
+        chrome.runtime.sendMessage(Object.assign({ type: "toolsmith:browserBar" }, bar));
+      } catch (e) {
+        // Extension reloaded: keep the change local.
+      }
+    }
+    s.placeBar = function () {
+      [userbar, mini].forEach(function (node) {
+        if (!s.barPos) {
+          node.style.left = node.style.top = node.style.bottom = node.style.transform = "";
+          return;
+        }
+        var view = s.view();
+        var w = node.offsetWidth || 30, h = node.offsetHeight || 30;
+        var x = Math.max(4, Math.min(s.barPos.x * view.w, view.w - w - 4));
+        var y = Math.max(4, Math.min(s.barPos.y * view.h, view.h - h - 4));
+        node.style.left = Math.round(x) + "px";
+        node.style.top = Math.round(y) + "px";
+        node.style.bottom = "auto";
+        node.style.transform = "none";
+      });
+    };
+    s.setBar = function (bar) {
+      if (!bar) return;
+      if (typeof bar.mini === "boolean") s.barMini = bar.mini;
+      if (bar.pos && isFinite(bar.pos.x) && isFinite(bar.pos.y)) s.barPos = { x: bar.pos.x, y: bar.pos.y };
+      s.wrap.setAttribute("data-bar", s.barMini ? "mini" : "full");
+      s.placeBar();
+    };
+    function setMini(value) {
+      s.setBar({ mini: value });
+      sendBar({ mini: value });
+    }
+    function drag(event, node, onClick) {
+      if (event.button !== 0) return;
+      event.preventDefault();
+      event.stopPropagation();
+      var rect = node.getBoundingClientRect();
+      var dx = event.clientX - rect.left, dy = event.clientY - rect.top;
+      var sx = event.clientX, sy = event.clientY, moved = false;
+      function move(e) {
+        if (!moved && Math.abs(e.clientX - sx) + Math.abs(e.clientY - sy) < 4) return;
+        moved = true;
+        s.wrap.classList.add("dragging");
+        var view = s.view();
+        s.barPos = { x: (e.clientX - dx) / view.w, y: (e.clientY - dy) / view.h };
+        s.placeBar();
+      }
+      function up() {
+        window.removeEventListener("pointermove", move, true);
+        window.removeEventListener("pointerup", up, true);
+        window.removeEventListener("pointercancel", up, true);
+        s.wrap.classList.remove("dragging");
+        if (moved) sendBar({ pos: s.barPos });
+        else if (onClick) onClick();
+      }
+      window.addEventListener("pointermove", move, true);
+      window.addEventListener("pointerup", up, true);
+      window.addEventListener("pointercancel", up, true);
+    }
+    grip.addEventListener("pointerdown", function (event) { drag(event, userbar); });
+    userbar.addEventListener("pointerdown", function (event) {
+      if (event.target === userbar || event.target === userText) drag(event, userbar);
+    });
+    shrink.addEventListener("click", function (event) {
+      event.stopPropagation();
+      setMini(true);
+    });
+    mini.addEventListener("pointerdown", function (event) {
+      drag(event, mini, function () { setMini(false); });
+    });
+    mini.addEventListener("click", function (event) {
+      event.stopPropagation();
+      if (event.detail === 0) setMini(false); // keyboard
+    });
+    window.addEventListener("resize", function () { s.placeBar(); });
 
     // While the client holds the tab, a real click anywhere takes it
     // over instead of reaching the page. Synthetic agent events are
@@ -3621,6 +3775,7 @@ function toolsmithOverlay(action, payload) {
   if (action === "show") {
     s.setClient(payload.client || { name: payload.server || "" });
     s.setMode(payload.state);
+    s.setBar(payload.bar || { mini: false });
     s.setWork(payload.status || "working");
     s.draw();
     return { ok: true, mode: s.mode };

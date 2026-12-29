@@ -975,7 +975,7 @@ test("judul grup selalu Toolsmith (bukan nama client), overlay tetap memakai nam
   assert.equal(record.client.icon, "", "ikon yang tidak aman harus dibuang");
   assert.equal(record.status, "working");
 
-  env.timers.advance(2_499);
+  env.timers.advance(59_999);
   await flush();
   assert.equal(env.groups.get(tab.groupId).title, "⏳ Toolsmith");
   env.timers.advance(1);
@@ -1007,6 +1007,77 @@ test("tabs.new membuka tab di latar belakang, tab aktif pengguna tidak berpindah
   assert.equal(nav.ok, true, nav.error);
   assert.equal(nav.result.tabId, created.id);
   assert.equal(env.tabList.find((t) => t.id === before.id).url, before.url);
+});
+
+test("jeda antar langkah tidak membuat status selesai; done langsung menandai ✅", async () => {
+  const env = setup();
+  await flush();
+  const socket = await env.enableAndAuth();
+  const created = await env.command(socket, "tabs.new", { url: "https://example.com/a" });
+  const tab = env.tabList.find((t) => t.id === created.result.tabId);
+  env.timers.advance(20_000); // agent sedang berpikir / memakai tool lain
+  await flush();
+  assert.equal(env.groups.get(tab.groupId).title, "⏳ Toolsmith");
+
+  const done = await env.command(socket, "done", {});
+  assert.equal(done.ok, true, done.error);
+  assert.deepEqual(done.result.closed, []);
+  await flush();
+  assert.equal(env.groups.get(tab.groupId).title, "✅ Toolsmith");
+  assert.equal(env.stored.browserTabs[String(tab.id)].status, "done");
+  assert.ok(env.tabList.some((t) => t.id === tab.id), "tanpa closeTabs tab tetap terbuka");
+  await flush();
+  assert.equal(env.stored.browserActivity[0].label, "Selesai");
+});
+
+test("done dengan closeTabs menutup semua tab yang dibuka Toolsmith saja", async () => {
+  const env = setup();
+  await flush();
+  const socket = await env.enableAndAuth();
+  // Tab 1 milik pengguna, hanya dipakai agent; tab 2 milik pengguna, tidak disentuh.
+  assert.equal((await env.command(socket, "snapshot", { tabId: 1 })).ok, true);
+  const a = await env.command(socket, "tabs.new", { url: "https://example.com/a" });
+  const b = await env.command(socket, "tabs.new", { url: "https://example.com/b" });
+  const c = await env.command(socket, "tabs.new", { url: "https://example.com/c" });
+  // Pengguna mengambil alih tab c: tab itu tidak boleh ditutup.
+  const sender = { tab: { id: c.result.tabId, title: "", url: "https://example.com/c" } };
+  await env.context.bcHandleMessage({ type: "toolsmith:browserTakeover", taken: true }, sender);
+
+  const done = await env.command(socket, "done", { closeTabs: true });
+  assert.equal(done.ok, true, done.error);
+  assert.deepEqual([...done.result.closed].sort(), [a.result.tabId, b.result.tabId].sort());
+  const open = env.tabList.map((t) => t.id);
+  assert.ok(open.includes(1) && open.includes(2), "tab pengguna tetap terbuka");
+  assert.ok(open.includes(c.result.tabId), "tab yang dipegang pengguna tetap terbuka");
+  assert.ok(!open.includes(a.result.tabId) && !open.includes(b.result.tabId));
+  assert.equal(env.stored.browserTabs[String(a.result.tabId)], undefined);
+});
+
+test("bar pengambilalihan: dikecilkan per tab, posisi geser disimpan, ambil alih lagi mulai penuh", async () => {
+  const env = setup();
+  await flush();
+  const socket = await env.enableAndAuth();
+  assert.equal((await env.command(socket, "snapshot", { tabId: 1 })).ok, true);
+  const sender = { tab: { id: 1, title: "Contoh", url: "https://example.com/" } };
+  await env.context.bcHandleMessage({ type: "toolsmith:browserTakeover", taken: true }, sender);
+
+  const mini = await env.context.bcHandleMessage({ type: "toolsmith:browserBar", mini: true }, sender);
+  assert.equal(mini.ok, true);
+  assert.equal(env.stored.browserTabs["1"].barMini, true);
+  await env.context.bcHandleMessage({ type: "toolsmith:browserBar", pos: { x: 1.4, y: 0.25 } }, sender);
+  assert.deepEqual(env.stored.browserUserbarPos, { x: 1, y: 0.25 }, "posisi dibatasi 0..1");
+  await env.context.bcHandleMessage({ type: "toolsmith:browserBar", pos: { x: "a", y: 2 } }, sender);
+  assert.deepEqual(env.stored.browserUserbarPos, { x: 1, y: 0.25 }, "nilai rusak diabaikan");
+
+  const payload = await env.context.bcOverlayPayload(env.stored.browserTabs["1"]);
+  assert.deepEqual(JSON.parse(JSON.stringify(payload.bar)), { mini: true, pos: { x: 1, y: 0.25 } });
+
+  await env.context.bcHandleMessage({ type: "toolsmith:browserTakeover", taken: false }, sender);
+  await env.context.bcHandleMessage({ type: "toolsmith:browserTakeover", taken: true }, sender);
+  assert.equal(env.stored.browserTabs["1"].barMini, false);
+
+  const other = await env.context.bcHandleMessage({ type: "toolsmith:browserBar", mini: true }, { tab: { id: 2 } });
+  assert.equal(other.ok, false, "tab yang tidak dikendalikan ditolak");
 });
 
 test("back/forward/reload memakai riwayat tab dan memberi pesan jelas di ujung riwayat", async () => {

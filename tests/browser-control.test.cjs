@@ -370,6 +370,7 @@ function setup({ servers, config, tabs, pages, fetch: fetchImpl } = {}) {
   const groups = new Map();
   let nextGroupId = 1;
   let nextTabId = 100;
+  let focusedWindowId = tabList.find((tab) => tab.active)?.windowId ?? 10;
 
   const chrome = {
     runtime: {
@@ -404,7 +405,11 @@ function setup({ servers, config, tabs, pages, fetch: fetchImpl } = {}) {
     },
     tabs: {
       async query(query) {
-        return tabList.filter((tab) => !query.active || tab.active).map((tab) => ({ ...tab }));
+        return tabList.filter((tab) =>
+          (!query.active || tab.active) &&
+          (!query.currentWindow || tab.windowId === focusedWindowId) &&
+          (query.groupId === undefined || tab.groupId === query.groupId)
+        ).map((tab) => ({ ...tab }));
       },
       async get(id) {
         const tab = tabList.find((t) => t.id === id);
@@ -413,7 +418,7 @@ function setup({ servers, config, tabs, pages, fetch: fetchImpl } = {}) {
       },
       async create({ url, active }) {
         if (active) for (const tab of tabList) tab.active = false;
-        const tab = { id: nextTabId++, url, title: "", active: Boolean(active), windowId: 10, status: "complete" };
+        const tab = { id: nextTabId++, url, title: "", active: Boolean(active), windowId: focusedWindowId, status: "complete" };
         tabList.push(tab);
         return { ...tab };
       },
@@ -474,6 +479,7 @@ function setup({ servers, config, tabs, pages, fetch: fetchImpl } = {}) {
     windows: {
       async update(id, props) {
         windowUpdates.push([id, props]);
+        if (props.focused) focusedWindowId = id;
       },
     },
     scripting: {
@@ -583,7 +589,7 @@ function setup({ servers, config, tabs, pages, fetch: fetchImpl } = {}) {
     return socket;
   }
 
-  return { timers, stored, chrome, sockets, tabList, pageMap, windowUpdates, scriptCalls, groups, context, command, enable, enableAndAuth };
+  return { timers, stored, chrome, sockets, tabList, pageMap, windowUpdates, scriptCalls, groups, context, command, enable, enableAndAuth, setFocusedWindow: (id) => { focusedWindowId = id; } };
 }
 
 function refOf(snapshot, label) {
@@ -1183,7 +1189,7 @@ test("jeda antar langkah tidak membuat status selesai; done langsung menandai �
   await flush();
   assert.equal(env.groups.get(tab.groupId).title, "⏳ Toolsmith");
 
-  const done = await env.command(socket, "done", {});
+  const done = await env.command(socket, "done", { groupId: tab.groupId });
   assert.equal(done.ok, true, done.error);
   assert.deepEqual(done.result.closed, []);
   await flush();
@@ -1207,7 +1213,7 @@ test("done dengan closeTabs menutup semua tab yang dibuka Toolsmith saja", async
   const sender = { tab: { id: c.result.tabId, title: "", url: "https://example.com/c" } };
   await env.context.bcHandleMessage({ type: "toolsmith:browserTakeover", taken: true }, sender);
 
-  const done = await env.command(socket, "done", { closeTabs: true });
+  const done = await env.command(socket, "done", { groupId: env.stored.browserTabs[String(a.result.tabId)].groupId, closeTabs: true });
   assert.equal(done.ok, true, done.error);
   assert.deepEqual([...done.result.closed].sort(), [a.result.tabId, b.result.tabId].sort());
   const open = env.tabList.map((t) => t.id);
@@ -1215,6 +1221,74 @@ test("done dengan closeTabs menutup semua tab yang dibuka Toolsmith saja", async
   assert.ok(open.includes(c.result.tabId), "tab yang dipegang pengguna tetap terbuka");
   assert.ok(!open.includes(a.result.tabId) && !open.includes(b.result.tabId));
   assert.equal(env.stored.browserTabs[String(a.result.tabId)], undefined);
+});
+
+test("lifecycle browser_done terisolasi per group dan closeTabs tidak menyentuh tab existing", async () => {
+  const env = setup({
+    tabs: [
+      { id: 1, url: "https://example.com/user-a", title: "User A", active: true, windowId: 10, status: "complete" },
+      { id: 2, url: "https://example.com/user-b", title: "User B", active: false, windowId: 11, status: "complete" },
+    ],
+    pages: {
+      1: makePage([el("h1", {}, ["User A"])]),
+      2: makePage([el("h1", {}, ["User B"])]),
+    },
+  });
+  await flush();
+  const socket = await env.enableAndAuth();
+
+  // Tab existing pengguna tetap dapat digunakan dan tidak masuk Toolsmith group.
+  const existing = await env.command(socket, "snapshot", { tabId: 1 });
+  assert.equal(existing.ok, true, existing.error);
+  assert.equal(env.stored.browserTabs["1"].groupId, undefined);
+
+  const first = await env.command(socket, "tabs.new", { url: "https://example.com/group-a" });
+  assert.equal(first.ok, true, first.error);
+  const groupA = first.result.groupId;
+  assert.ok(groupA);
+
+  // Berpindah ke window kedua menghasilkan group Toolsmith terpisah.
+  await env.command(socket, "tabs.select", { tabId: 2 });
+  const second = await env.command(socket, "tabs.new", { url: "https://example.com/group-b" });
+  assert.equal(second.ok, true, second.error);
+  const groupB = second.result.groupId;
+  assert.ok(groupB);
+  assert.notEqual(groupA, groupB);
+
+  const listed = await env.command(socket, "tabs.list");
+  assert.equal(listed.ok, true, listed.error);
+  assert.equal(listed.result.find((tab) => tab.tabId === first.result.tabId).groupId, groupA);
+  assert.equal(listed.result.find((tab) => tab.tabId === second.result.tabId).groupId, groupB);
+  assert.equal(listed.result.find((tab) => tab.tabId === 1).groupId, undefined);
+
+  // Menyelesaikan group A tidak mengubah pony/title di group B.
+  const doneA = await env.command(socket, "done", { groupId: groupA });
+  assert.equal(doneA.ok, true, doneA.error);
+  assert.equal(env.groups.get(groupA).title, "✅ Toolsmith");
+  assert.equal(env.groups.get(groupB).title, "⏳ Toolsmith");
+  assert.equal(env.stored.browserTabs[String(first.result.tabId)].status, "done");
+  assert.equal(env.stored.browserTabs[String(second.result.tabId)].status, "working");
+
+  // closeTabs hanya menutup tab yang dibuat Toolsmith di group B.
+  const doneB = await env.command(socket, "done", { groupId: groupB, closeTabs: true });
+  assert.equal(doneB.ok, true, doneB.error);
+  assert.deepEqual(doneB.result.closed, [second.result.tabId]);
+  assert.ok(env.tabList.some((tab) => tab.id === 1), "tab existing pertama tetap terbuka");
+  assert.ok(env.tabList.some((tab) => tab.id === 2), "tab existing kedua tetap terbuka");
+  assert.ok(env.tabList.some((tab) => tab.id === first.result.tabId), "tab group A tetap terbuka");
+  assert.ok(!env.tabList.some((tab) => tab.id === second.result.tabId), "hanya tab group B yang ditutup");
+});
+
+test("browser_done menolak groupId yang hilang atau bukan group Toolsmith", async () => {
+  const env = setup();
+  await flush();
+  const socket = await env.enableAndAuth();
+  const missing = await env.command(socket, "done", {});
+  assert.equal(missing.ok, false);
+  assert.match(missing.error, /groupId/);
+  const unknown = await env.command(socket, "done", { groupId: 999 });
+  assert.equal(unknown.ok, false);
+  assert.match(unknown.error, /tidak ditemukan/);
 });
 
 test("bar pengambilalihan: dikecilkan per tab, posisi geser disimpan, ambil alih lagi mulai penuh", async () => {

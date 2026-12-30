@@ -413,7 +413,6 @@ async function bcRunCommand(socket, message) {
   const params = message.params || {};
   const caller = bcSanitizeCaller(message.caller);
   if (caller) bcCaller = caller;
-  bcBeginWork();
   try {
     const result = await bcHandleCommand(method, params);
     bcSend(socket, { type: "result", id, ok: true, result });
@@ -422,8 +421,6 @@ async function bcRunCommand(socket, message) {
     const error = String((err && err.message) || err);
     bcSend(socket, { type: "result", id, ok: false, error });
     bcRecord(method, params, null, error);
-  } finally {
-    bcEndWork({ immediately: method === "done" });
   }
 }
 
@@ -533,6 +530,13 @@ async function bcTabInfoWithOwner(tab) {
   const record = await bcTabRecord(tab.id).catch(() => null);
   if (record) {
     info.controlledBy = record.state === "user" ? "user" : "toolsmith";
+    if (record.groupId !== undefined && record.groupId !== null && tab.groupId === record.groupId) {
+      info.groupId = record.groupId;
+    } else if (record.groupId !== undefined && record.groupId !== null) {
+      delete record.groupId;
+      await bcSaveTabs();
+      await bcSetTabWork(tab.id, record.status || "working");
+    }
     if (record.created) info.openedByToolsmith = true;
   }
   return info;
@@ -994,24 +998,35 @@ async function bcExecute(method, params) {
       if (params.url) await bcWaitForLoad(tab.id, BROWSER_NAV_TIMEOUT_MS);
       const fresh = (await chrome.tabs.get(tab.id).catch(() => tab)) || tab;
       await bcAttachTab(fresh, { created: true, groupId });
-      return bcTabInfo(fresh);
+      return { ...bcTabInfo(fresh), ...(groupId !== null ? { groupId } : {}) };
     }
     case "done": {
-      // The agent says the whole task is finished. With closeTabs, close
-      // every tab Toolsmith opened in one go; tabs the user already had
-      // open, or has taken over, stay.
+      const groupId = Number(params.groupId);
+      if (!Number.isSafeInteger(groupId) || groupId <= 0) {
+        throw new Error("browser_done membutuhkan groupId dari browser_tab_list.");
+      }
+      const group = chrome.tabGroups && await chrome.tabGroups.get(groupId).catch(() => null);
+      if (!group) throw new Error(`Group Toolsmith ${groupId} tidak ditemukan.`);
       const tabs = await bcLoadTabs();
+      const groupTabs = await chrome.tabs.query({ groupId });
+      const memberIds = new Set((groupTabs || []).map((tab) => tab.id));
+      const managed = [...tabs].some(([tabId, record]) =>
+        memberIds.has(tabId) && record.groupId === groupId && record.state === "toolsmith");
+      if (!managed) throw new Error(`Group ${groupId} bukan group yang dikelola Toolsmith.`);
+      await bcSetGroupWork(groupId, "done");
       const closed = [];
       if (params.closeTabs) {
         for (const [tabId, record] of [...tabs]) {
-          if (record.state !== "toolsmith" || !record.created) continue;
+          if (!memberIds.has(tabId) || record.groupId !== groupId || record.state !== "toolsmith" || !record.created) continue;
+          const current = await chrome.tabs.get(tabId).catch(() => null);
+          if (!current || current.groupId !== groupId) continue;
           await chrome.tabs.remove(tabId).catch(() => {});
           tabs.delete(tabId);
           closed.push(tabId);
         }
         if (closed.length) await bcSaveTabs();
       }
-      return { done: true, closed };
+      return { done: true, groupId, closed };
     }
     case "tabs.close": {
       const tab = await bcResolveTab(params.tabId);
@@ -3129,9 +3144,9 @@ const bcGroups = new Map(); // windowId -> groupId
 let bcTabs = null; // tabId -> { state, created, server, title, url, since }
 let bcLogChain = Promise.resolve();
 let bcCaller = null; // { name, title, icon } of the MCP client issuing commands
-let bcBusy = 0;
-let bcIdleTimer = null;
-// Agents call browser_done when the task ends; without it, a tab shows
+const bcGroupIdleTimers = new Map(); // groupId -> idle timer
+const bcTabIdleTimers = new Map(); // ungrouped existing tabId -> idle timer
+// Each Toolsmith group (or an ungrouped existing tab) falls back to
 // "Selesai" after this long without browser commands. Long enough that
 // the agent thinking or using other tools between steps keeps ⏳.
 const BC_IDLE_MS = 60_000;
@@ -3251,54 +3266,59 @@ async function bcClientForOverlay(record) {
   return { name, icon };
 }
 
-function bcBeginWork() {
-  bcBusy += 1;
-  const wasIdle = bcBusy === 1 && !bcIdleTimer;
-  if (bcIdleTimer) clearTimeout(bcIdleTimer);
-  bcIdleTimer = null;
-  if (wasIdle) bcUpdateGroupTitles("working");
-}
-
-function bcEndWork({ immediately = false } = {}) {
-  bcBusy = Math.max(0, bcBusy - 1);
-  if (bcBusy) return;
-  if (bcIdleTimer) clearTimeout(bcIdleTimer);
-  bcIdleTimer = null;
-  if (immediately) {
-    bcSetWork("done");
-    return;
-  }
-  bcIdleTimer = setTimeout(() => {
-    bcIdleTimer = null;
-    bcSetWork("done");
-  }, BC_IDLE_MS);
-}
-
-// Status of every tab the client holds, in the overlay and as an
-// icon in front of the tab group title (⏳ working, ✅ done).
-async function bcSetWork(status) {
+// Status and idle fallback are scoped to one Toolsmith tab group.
+async function bcSetGroupWork(groupId, status) {
   const tabs = await bcLoadTabs();
+  const groupTabs = await chrome.tabs.query({ groupId }).catch(() => []);
+  const memberIds = new Set((groupTabs || []).map((tab) => tab.id));
   const touched = [];
   for (const [tabId, record] of tabs) {
-    if (record.state !== "toolsmith" || record.status === status) continue;
+    if (!memberIds.has(tabId) || record.groupId !== groupId || record.state !== "toolsmith" || record.status === status) continue;
     record.status = status;
     touched.push(tabId);
   }
   if (touched.length) await bcSaveTabs();
   await Promise.all(touched.map((tabId) => bcOverlay(tabId, "status", { status })));
-  await bcUpdateGroupTitles(status);
+  if (chrome.tabGroups && chrome.tabGroups.update) {
+    await chrome.tabGroups.update(groupId, { title: bcGroupTitle(status) }).catch(() => {});
+  }
+  const timer = bcGroupIdleTimers.get(groupId);
+  if (timer) clearTimeout(timer);
+  bcGroupIdleTimers.delete(groupId);
+  if (status === "working") {
+    const next = setTimeout(() => {
+      bcGroupIdleTimers.delete(groupId);
+      bcSetGroupWork(groupId, "done");
+    }, BC_IDLE_MS);
+    bcGroupIdleTimers.set(groupId, next);
+  }
+}
+
+async function bcSetTabWork(tabId, status) {
+  const tabs = await bcLoadTabs();
+  const record = tabs.get(tabId);
+  if (!record || record.groupId !== undefined && record.groupId !== null || record.state !== "toolsmith") return;
+  if (record.status !== status) {
+    record.status = status;
+    await bcSaveTabs();
+    await bcOverlay(tabId, "status", { status });
+  }
+  const timer = bcTabIdleTimers.get(tabId);
+  if (timer) clearTimeout(timer);
+  bcTabIdleTimers.delete(tabId);
+  if (status === "working") {
+    const next = setTimeout(() => {
+      bcTabIdleTimers.delete(tabId);
+      bcSetTabWork(tabId, "done");
+    }, BC_IDLE_MS);
+    bcTabIdleTimers.set(tabId, next);
+  }
 }
 
 // The group is always named "Toolsmith", whichever MCP client drives it;
 // the client name still shows in the overlay and the activity log.
 function bcGroupTitle(status) {
   return `${status === "done" ? "✅" : "⏳"} ${BROWSER_GROUP_TITLE}`;
-}
-
-async function bcUpdateGroupTitles(status) {
-  if (!chrome.tabGroups || !chrome.tabGroups.update) return;
-  await Promise.all([...bcGroups.values()].map((groupId) =>
-    chrome.tabGroups.update(groupId, { title: bcGroupTitle(status) }).catch(() => {})));
 }
 
 function bcSessionArea() {
@@ -3452,7 +3472,11 @@ async function bcAttachTab(tab, { created = false, groupId } = {}) {
     since: Date.now(),
   };
   if (created) record.created = true;
-  if (groupId !== undefined && groupId !== null) record.groupId = groupId;
+  if (groupId !== undefined && groupId !== null) {
+    record.groupId = groupId;
+  } else if (record.groupId !== undefined && record.groupId !== null && tab.groupId !== record.groupId) {
+    delete record.groupId;
+  }
   if (tab.windowId !== undefined) record.windowId = tab.windowId;
   // The client currently issuing commands now drives this tab.
   if (bcCaller) record.client = { name: bcCallerLabel(bcCaller), icon: bcCaller.icon || "" };
@@ -3463,6 +3487,13 @@ async function bcAttachTab(tab, { created = false, groupId } = {}) {
   tabs.set(tab.id, record);
   await bcSaveTabs();
   await bcOverlay(tab.id, "show", await bcOverlayPayload(record));
+  if (record.state === "toolsmith") {
+    if (record.groupId !== undefined && record.groupId !== null) {
+      await bcSetGroupWork(record.groupId, "working");
+    } else {
+      await bcSetTabWork(tab.id, "working");
+    }
+  }
   return record;
 }
 

@@ -1669,6 +1669,19 @@ function toolsmithPageAgent(action, payload) {
       if (role === "heading") {
         var level = tag.charAt(1) || attr(el, "aria-level") || "";
         push(pad + "- heading" + quoted(nameOf(el, role)) + (level ? " [level=" + level + "]" : ""));
+        // Some sites (notably YouTube) put the actionable video link
+        // inside the heading. Keep the heading in the snapshot, but do
+        // not stop traversal before its interactive descendants get refs.
+        if (hasInteractiveDescendant(el)) {
+          var headingChildren = renderedChildren(el);
+          for (var h = 0; h < headingChildren.length; h++) {
+            var headingChild = headingChildren[h];
+            if (isHidden(headingChild)) continue;
+            if (isInteractive(headingChild, roleOf(headingChild)) || hasInteractiveDescendant(headingChild)) {
+              visit(headingChild, depth + 1);
+            }
+          }
+        }
         return;
       }
 

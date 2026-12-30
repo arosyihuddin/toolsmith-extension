@@ -805,6 +805,23 @@ test("snapshot aria: heading/nav/link+url/teks/form, hidden dilewati, password t
   assert.ok(!snapshot.includes("Tidak terlihat"), "elemen display:none ikut snapshot");
 });
 
+test("snapshot heading tetap mengekspos link interaktif di dalamnya", async () => {
+  const anchor = el("a", { href: "https://www.youtube.com/watch?v=video123" }, ["Video rekomendasi"]);
+  const heading = el("h3", {}, [anchor]);
+  const page = makePage([el("main", {}, [heading])], "https://www.youtube.com/");
+  const env = setup({ pages: { 1: page } });
+  await flush();
+  const socket = await env.enableAndAuth();
+
+  const snap = await env.command(socket, "snapshot");
+  assert.ok(snap.result.snapshot.includes('- heading "Video rekomendasi" [level=3]'));
+  const ref = snap.result.snapshot.match(/ref=(e[0-9]+)/)?.[1];
+  assert.ok(ref, snap.result.snapshot);
+  assert.ok(snap.result.snapshot.includes("- /url: https://www.youtube.com/watch?v=video123"));
+
+  assert.equal(page.window.__toolsmithRefs[ref], anchor, "ref harus menunjuk langsung ke anchor, bukan heading");
+});
+
 test("click mengirim urutan event pointer/mouse lalu snapshot segar", async () => {
   const { page, submit } = richPage();
   let clicked = false;

@@ -822,6 +822,26 @@ test("snapshot heading tetap mengekspos link interaktif di dalamnya", async () =
   assert.equal(page.window.__toolsmithRefs[ref], anchor, "ref harus menunjuk langsung ke anchor, bukan heading");
 });
 
+test("inspect DOM mengembalikan atribut elemen dan rantai ancestor tanpa mengubah halaman", async () => {
+  const anchor = el("a", { href: "https://www.youtube.com/watch?v=video123", id: "thumbnail", tabindex: "-1" }, ["Thumbnail"]);
+  const thumbnail = el("ytd-thumbnail", { class: "style-scope ytd-rich-grid-media" }, [anchor]);
+  const card = el("ytd-rich-item-renderer", { id: "video-card" }, [thumbnail]);
+  const page = makePage([el("main", {}, [card])], "https://www.youtube.com/");
+  const env = setup({ pages: { 1: page } });
+  await flush();
+  const socket = await env.enableAndAuth();
+
+  const inspected = await env.command(socket, "inspect", { selector: "a", maxResults: 1, ancestorDepth: 4 });
+  assert.equal(inspected.ok, true);
+  assert.equal(inspected.result.selector, "a");
+  assert.equal(inspected.result.matchCount, 1);
+  assert.equal(inspected.result.items[0].element.tag, "a");
+  assert.equal(inspected.result.items[0].element.href, "https://www.youtube.com/watch?v=video123");
+  assert.equal(inspected.result.items[0].element.attributes.tabindex, "-1");
+  assert.deepEqual(inspected.result.items[0].ancestors.map((item) => item.tag), ["ytd-thumbnail", "ytd-rich-item-renderer", "main", "body"]);
+  assert.equal(anchor.parentNode, thumbnail, "inspection tidak mengubah struktur DOM");
+});
+
 test("click mengirim urutan event pointer/mouse lalu snapshot segar", async () => {
   const { page, submit } = richPage();
   let clicked = false;

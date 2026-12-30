@@ -1025,6 +1025,20 @@ async function bcExecute(method, params) {
       await bcAttachTab(tab);
       return bcSnapshotOf(tab);
     }
+    case "inspect": {
+      if (!params.selector || typeof params.selector !== "string") {
+        throw new Error("inspect membutuhkan CSS selector.");
+      }
+      const tab = await bcResolveTab(params.tabId);
+      await bcAttachTab(tab);
+      const inspected = await bcRunAgent(tab.id, "inspect", {
+        selector: params.selector,
+        index: params.index,
+        maxResults: params.maxResults,
+        ancestorDepth: params.ancestorDepth,
+      });
+      return { tabId: tab.id, ...inspected };
+    }
     case "click": {
       if (!params.ref) throw new Error("click membutuhkan ref dari snapshot.");
       const tab = await bcResolveTab(params.tabId);
@@ -1592,6 +1606,101 @@ function toolsmithPageAgent(action, payload) {
   // Snapshot: compact aria-style tree with [ref=eN] on interactive
   // elements. Refs live on the page (window.__toolsmithRefs) and
   // are replaced by every snapshot.
+
+  function inspectDom(p) {
+    var selector = String(p.selector || "").trim();
+    if (!selector) throw new Error("CSS selector tidak boleh kosong.");
+    var found;
+    try {
+      found = deepQueryAll(selector);
+    } catch (e) {
+      throw new Error("Selector CSS tidak valid: " + selector);
+    }
+    var index = Number.isInteger(p.index) && p.index >= 0 ? p.index : 0;
+    var maxResults = Math.max(1, Math.min(Number(p.maxResults) || 3, 5));
+    var ancestorDepth = Math.max(0, Math.min(Number(p.ancestorDepth) || 6, 10));
+    function attrsOf(el) {
+      var out = {};
+      var attrs = el.attributes;
+      if (!attrs) return out;
+      for (var i = 0; i < attrs.length && i < 60; i++) {
+        var item = attrs[i];
+        if (!item || !item.name) continue;
+        var value = String(item.value || "");
+        out[item.name] = value.length > 500 ? value.slice(0, 499) + "…" : value;
+      }
+      // Lightweight support for test DOMs and unusual host objects.
+      if (!attrs.length && typeof attrs === "object") {
+        Object.keys(attrs).slice(0, 60).forEach(function (key) { out[key] = String(attrs[key]).slice(0, 500); });
+      }
+      return out;
+    }
+    function nodeInfo(el, includeHtml) {
+      var tag = tagOf(el);
+      var rect = null;
+      try {
+        var box = el.getBoundingClientRect && el.getBoundingClientRect();
+        if (box) rect = { x: Math.round(box.x || box.left || 0), y: Math.round(box.y || box.top || 0), width: Math.round(box.width || 0), height: Math.round(box.height || 0) };
+      } catch (e) { rect = null; }
+      var info = {
+        tag: tag,
+        id: attr(el, "id") || "",
+        class: typeof el.className === "string" ? el.className.slice(0, 500) : (attr(el, "class") || ""),
+        role: attr(el, "role"),
+        tabindex: attr(el, "tabindex"),
+        href: el.href || attr(el, "href") || null,
+        onclickAttribute: attr(el, "onclick"),
+        hasOnclickProperty: typeof el.onclick === "function",
+        attributes: attrsOf(el),
+        text: cap(el.innerText || el.textContent || "", 240),
+        rect: rect,
+      };
+      var shadow = shadowRootOf(el);
+      if (shadow) {
+        info.shadowRoot = {
+          present: true,
+          mode: shadow.mode || "unknown",
+          childTags: Array.prototype.slice.call(shadow.children || []).slice(0, 30).map(tagOf),
+        };
+      } else {
+        info.shadowRoot = { present: false };
+      }
+      if (includeHtml) {
+        try { info.outerHTML = String(el.outerHTML || "").slice(0, 2500); }
+        catch (e) { info.outerHTML = ""; }
+      }
+      return info;
+    }
+    function parentOf(el) {
+      if (el.parentElement) return el.parentElement;
+      var parent = el.parentNode;
+      return parent && parent.host ? parent.host : null;
+    }
+    var items = [];
+    for (var n = index; n < found.length && items.length < maxResults; n++) {
+      var el = found[n];
+      if (!el || el.nodeType !== 1) continue;
+      var ancestors = [];
+      var parent = parentOf(el);
+      var depth = 0;
+      while (parent && depth < ancestorDepth) {
+        ancestors.push(nodeInfo(parent, true));
+        parent = parentOf(parent);
+        depth++;
+      }
+      items.push({ index: n, element: nodeInfo(el, true), ancestors: ancestors });
+    }
+    return {
+      ok: true,
+      url: (window.location && window.location.href) || "",
+      title: document.title || "",
+      selector: selector,
+      matchCount: found.length,
+      returned: items.length,
+      items: items,
+      note: "Read-only DOM inspection. Registered addEventListener handlers are not introspectable from page JavaScript.",
+    };
+  }
 
   function snapshot() {
     collectLabels();
@@ -2794,6 +2903,7 @@ function toolsmithPageAgent(action, payload) {
     if (action === "fill-credential") return settle(fillCredential(payload));
     if (action === "type") return settle(typeRef(payload.ref, payload.text, payload.submit));
     if (action === "snapshot") return snapshot();
+    if (action === "inspect") return inspectDom(payload || {});
     if (action === "scroll") return settle(scrollAction(payload));
     if (action === "select") return selectAction(payload.ref, payload.values);
     if (action === "wait-check") return waitCheck(payload);
@@ -2848,6 +2958,7 @@ const BC_METHOD_LABELS = {
   "tabs.select": "Berpindah tab",
   navigate: "Membuka alamat",
   snapshot: "Membaca halaman",
+  inspect: "Memeriksa struktur DOM",
   click: "Mengklik",
   hover: "Mengarahkan kursor",
   drag: "Menyeret elemen",

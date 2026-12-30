@@ -39,6 +39,9 @@ class FakeElement {
     this.scrolled = false;
     this.submitted = false;
     this._value = attrs.value === undefined ? "" : String(attrs.value);
+    this.selectionStart = this._value.length;
+    this.selectionEnd = this._value.length;
+    this.eventDetails = [];
     for (const child of children) this.append(child);
   }
   get children() {
@@ -57,11 +60,16 @@ class FakeElement {
   set value(next) {
     this.valueSetViaSetter = true;
     this._value = String(next);
+    this.selectionStart = this.selectionEnd = this._value.length;
     if (this.tagName === "SELECT") {
       for (const option of this.children) {
         if (option.tagName === "OPTION") option.selected = option.value === this._value;
       }
     }
+  }
+  setSelectionRange(start, end) {
+    this.selectionStart = Math.max(0, Math.min(this._value.length, start));
+    this.selectionEnd = Math.max(this.selectionStart, Math.min(this._value.length, end));
   }
   get href() {
     return this.attributes.href || "";
@@ -126,8 +134,9 @@ class FakeElement {
   }
   dispatchEvent(event) {
     this.events.push(event.type);
+    this.eventDetails.push(event);
     for (const listener of this.listeners[event.type] || []) listener(event);
-    return true;
+    return !event.defaultPrevented;
   }
   click() {
     this.events.push("click");
@@ -153,9 +162,72 @@ class FakeElement {
 
 const el = (tag, attrs, children) => new FakeElement(tag, attrs, children);
 
+class FakeRange {
+  constructor() {
+    this.container = null;
+    this.startOffset = 0;
+    this.endOffset = 0;
+  }
+  selectNodeContents(node) {
+    this.container = node;
+    this.startOffset = 0;
+    this.endOffset = String(node.textContent || "").length;
+  }
+  deleteContents() {
+    if (!this.container) return;
+    const value = String(this.container.textContent || "");
+    this.container.textContent = value.slice(0, this.startOffset) + value.slice(this.endOffset);
+    this.endOffset = this.startOffset;
+  }
+  insertNode(node) {
+    if (!this.container) return;
+    const value = String(this.container.textContent || "");
+    const inserted = String(node.textContent || "");
+    this.container.textContent = value.slice(0, this.startOffset) + inserted + value.slice(this.endOffset);
+    this.startOffset += inserted.length;
+    this.endOffset = this.startOffset;
+  }
+  setStartAfter() {}
+  collapse(toStart) {
+    if (toStart) this.endOffset = this.startOffset;
+    else this.startOffset = this.endOffset;
+  }
+}
+
+class FakeSelection {
+  constructor() {
+    this.range = null;
+  }
+  get rangeCount() {
+    return this.range ? 1 : 0;
+  }
+  get anchorNode() {
+    return this.range?.container || null;
+  }
+  get anchorOffset() {
+    return this.range?.startOffset || 0;
+  }
+  getRangeAt() {
+    return this.range;
+  }
+  removeAllRanges() {
+    this.range = null;
+  }
+  addRange(range) {
+    this.range = range;
+  }
+  collapse(node, offset) {
+    const range = new FakeRange();
+    range.container = node;
+    range.startOffset = range.endOffset = offset;
+    this.range = range;
+  }
+}
+
 class FakeDocument {
   constructor(children, title = "Judul Halaman") {
     this.title = title;
+    this.selection = new FakeSelection();
     this.body = el("body", {}, children);
     this.documentElement = el("html", {}, [this.body]);
     this.activeElement = this.body;
@@ -164,6 +236,15 @@ class FakeDocument {
       for (const child of node.children || []) adopt(child);
     };
     adopt(this.documentElement);
+  }
+  createRange() {
+    return new FakeRange();
+  }
+  createTextNode(text) {
+    return new FakeText(String(text));
+  }
+  getSelection() {
+    return this.selection;
   }
   getElementById(id) {
     let found = null;
@@ -186,7 +267,12 @@ class FakeDocument {
 class FakeEvent {
   constructor(type, opts = {}) {
     this.type = type;
+    this.defaultPrevented = false;
+    this.isTrusted = false;
     Object.assign(this, opts);
+  }
+  preventDefault() {
+    if (this.cancelable) this.defaultPrevented = true;
   }
 }
 class FakeMouseEvent extends FakeEvent {}
@@ -206,6 +292,7 @@ function makePage(children, url = "https://example.com/") {
     }),
     HTMLInputElement: FakeElement,
     HTMLTextAreaElement: FakeElement,
+    getSelection: () => document.getSelection(),
   };
   const context = createContext({
     document,
@@ -464,12 +551,15 @@ function setup({ servers, config, tabs, pages, fetch: fetchImpl } = {}) {
   async function command(socket, method, params = {}, advanceMs = 0) {
     const id = `cmd-${++commandSeq}`;
     socket.message({ type: "command", id, method, params });
-    await flush();
-    if (advanceMs) {
-      timers.advance(advanceMs);
+    let reply = null;
+    const attempts = advanceMs ? 1_000 : 1;
+    for (let attempt = 0; attempt < attempts; attempt += 1) {
       await flush();
+      if (advanceMs) timers.advance(advanceMs);
+      await flush();
+      reply = socket.sent.find((msg) => msg.type === "result" && msg.id === id);
+      if (reply) break;
     }
-    const reply = socket.sent.find((msg) => msg.type === "result" && msg.id === id);
     assert.ok(reply, `tidak ada balasan untuk ${method}`);
     return reply;
   }
@@ -822,6 +912,26 @@ test("snapshot heading tetap mengekspos link interaktif di dalamnya", async () =
   assert.equal(page.window.__toolsmithRefs[ref], anchor, "ref harus menunjuk langsung ke anchor, bukan heading");
 });
 
+test("snapshot mengekspos anchor href aria-hidden sebagai target klik", async () => {
+  const anchor = el("a", {
+    href: "https://www.youtube.com/watch?v=thumbnail123",
+    "aria-hidden": "true",
+    tabindex: "-1",
+    class: "ytLockupViewModelContentImage",
+  }, ["Thumbnail"]);
+  const card = el("div", {}, [anchor]);
+  const page = makePage([el("main", {}, [card])], "https://www.youtube.com/");
+  const env = setup({ pages: { 1: page } });
+  await flush();
+  const socket = await env.enableAndAuth();
+
+  const snap = await env.command(socket, "snapshot");
+  const ref = snap.result.snapshot.match(/ref=(e[0-9]+)/)?.[1];
+  assert.ok(ref, snap.result.snapshot);
+  assert.ok(snap.result.snapshot.includes("- /url: https://www.youtube.com/watch?v=thumbnail123"));
+  assert.equal(page.window.__toolsmithRefs[ref], anchor, "ref harus menunjuk ke anchor thumbnail");
+});
+
 test("inspect DOM mengembalikan atribut elemen dan rantai ancestor tanpa mengubah halaman", async () => {
   const anchor = el("a", { href: "https://www.youtube.com/watch?v=video123", id: "thumbnail", tabindex: "-1" }, ["Thumbnail"]);
   const thumbnail = el("ytd-thumbnail", { class: "style-scope ytd-rich-grid-media" }, [anchor]);
@@ -890,6 +1000,23 @@ test("type mengganti nilai, submit mengirim form, select bisa dipilih lewat teks
   assert.equal(chosen.ok, true);
   assert.equal(city.value, "bdg");
   assert.match(chosen.result.snapshot, /- option "Bandung" \[selected\]/);
+});
+
+test("type tidak membagi label panjang saat memilih opsi select", async () => {
+  const select = el("select", { "aria-label": "Destination" }, [
+    el("option", { value: "old", selected: true }, ["Old"]),
+    el("option", { value: "intl" }, ["International Hub"]),
+  ]);
+  const env = setup({ pages: { 1: makePage([select]) } });
+  await flush();
+  const socket = await env.enableAndAuth();
+  const snap = await env.command(socket, "snapshot", { tabId: 1 });
+  const ref = refOf(snap.result.snapshot, "Destination");
+  const reply = await env.command(socket, "type", { tabId: 1, ref, text: "International Hub" }, 11_000);
+  assert.equal(reply.ok, true, reply.error);
+  assert.equal(select.value, "intl");
+  assert.equal(select.children[1].selected, true);
+  assert.equal(env.scriptCalls.filter((call) => call.args[0] === "type").length, 1);
 });
 
 test("ref basi memberi error jelas untuk snapshot lagi", async () => {
@@ -1253,8 +1380,110 @@ test("type mengetik per karakter dengan event keyboard, menghapus isi lama dulu"
   const count = (type) => input.events.filter((name) => name === type).length;
   assert.equal(count("keydown"), 4);
   assert.equal(count("keyup"), 4);
-  assert.equal(count("beforeinput"), 4);
+  assert.equal(count("beforeinput"), 5); // clear + one per character
   assert.equal(count("change"), 1);
+
+  // Background-tab timer throttling must not slow or break longer input.
+  env.pageMap[1].window.setTimeout = () => {
+    throw new Error("browser_type must not depend on page timers");
+  };
+  const longText = "L".repeat(500);
+  const longReply = await env.command(socket, "type", { tabId: 1, ref, text: longText }, 40);
+  assert.equal(longReply.ok, true, longReply.error);
+  assert.equal(input.value, longText);
+  assert.equal(input.events.filter((name) => name === "keydown").length, 4 + longText.length);
+  assert.equal(input.events.filter((name) => name === "keyup").length, 4 + longText.length);
+  assert.equal(
+    env.scriptCalls.filter((call) => call.args[0] === "type").length,
+    2 + Math.ceil(longText.length / 2),
+    "type-info + input panjang harus diproses dalam beberapa batch terpisah",
+  );
+});
+
+test("type mempertahankan event per karakter untuk autocomplete", async () => {
+  const input = el("input", { type: "text", "aria-label": "Autocomplete" });
+  const observed = [];
+  input.addEventListener("input", () => {
+    if (input.value) observed.push(input.value);
+  });
+  const env = setup({ pages: { 1: makePage([input]) } });
+  await flush();
+  const socket = await env.enableAndAuth();
+  const snap = await env.command(socket, "snapshot", { tabId: 1 });
+  const ref = refOf(snap.result.snapshot, "Autocomplete");
+  const reply = await env.command(socket, "type", { tabId: 1, ref, text: "tea" }, 11_000);
+  assert.equal(reply.ok, true, reply.error);
+  assert.deepEqual(observed, ["t", "te", "tea"]);
+});
+
+test("type menghormati pembatalan beforeinput dan tetap melepas keyup", async () => {
+  const input = el("input", { type: "text", "aria-label": "Cancelable", value: "old" });
+  input.addEventListener("beforeinput", (event) => {
+    if (event.inputType === "insertText" && event.data === "x") event.preventDefault();
+  });
+  const env = setup({ pages: { 1: makePage([input]) } });
+  await flush();
+  const socket = await env.enableAndAuth();
+  const snap = await env.command(socket, "snapshot", { tabId: 1 });
+  const ref = refOf(snap.result.snapshot, "Cancelable");
+  const reply = await env.command(socket, "type", { tabId: 1, ref, text: "xY" }, 11_000);
+  assert.equal(reply.ok, true, reply.error);
+  assert.equal(input.value, "Y");
+  assert.equal(input.events.filter((name) => name === "keyup").length, 2);
+  assert.equal(input.events.filter((name) => name === "input").length, 2); // clear + accepted Y
+});
+
+test("type mengirim metadata keyboard yang benar untuk shift dan punctuation", async () => {
+  const input = el("input", { type: "text", "aria-label": "Keyboard" });
+  const env = setup({ pages: { 1: makePage([input]) } });
+  await flush();
+  const socket = await env.enableAndAuth();
+  const snap = await env.command(socket, "snapshot", { tabId: 1 });
+  const ref = refOf(snap.result.snapshot, "Keyboard");
+  const reply = await env.command(socket, "type", { tabId: 1, ref, text: "A?" }, 11_000);
+  assert.equal(reply.ok, true, reply.error);
+  const keys = input.eventDetails.filter((event) => event.type === "keydown");
+  assert.equal(keys[0].key, "A");
+  assert.equal(keys[0].code, "KeyA");
+  assert.equal(keys[0].shiftKey, true);
+  assert.equal(keys[1].key, "?");
+  assert.equal(keys[1].code, "Slash");
+  assert.equal(keys[1].shiftKey, true);
+  assert.equal(keys[0].isTrusted, false);
+});
+
+test("type mempertahankan selection input di antara batch", async () => {
+  const input = el("input", { type: "text", "aria-label": "Caret", value: "stale" });
+  input.addEventListener("input", () => {
+    if (input.value === "abcdefgh") input.setSelectionRange(2, 4);
+  });
+  const env = setup({ pages: { 1: makePage([input]) } });
+  await flush();
+  const socket = await env.enableAndAuth();
+  const snap = await env.command(socket, "snapshot", { tabId: 1 });
+  const ref = refOf(snap.result.snapshot, "Caret");
+  const reply = await env.command(socket, "type", { tabId: 1, ref, text: "abcdefghijkl" }, 11_000);
+  assert.equal(reply.ok, true, reply.error);
+  assert.equal(input.value, "abijklefgh");
+  assert.equal(input.selectionStart, 6);
+  assert.equal(input.selectionEnd, 6);
+});
+
+test("type contenteditable menghormati caret di antara batch", async () => {
+  const editor = el("div", { contenteditable: "true", "aria-label": "Editor" }, ["stale"]);
+  editor.addEventListener("input", () => {
+    if (editor.textContent === "abcdefgh") env.pageMap[1].window.getSelection().collapse(editor, 2);
+  });
+  const env = setup({ pages: { 1: makePage([editor]) } });
+  await flush();
+  const socket = await env.enableAndAuth();
+  const snap = await env.command(socket, "snapshot", { tabId: 1 });
+  const ref = refOf(snap.result.snapshot, "Editor");
+  const reply = await env.command(socket, "type", { tabId: 1, ref, text: "abcdefghijkl" }, 11_000);
+  assert.equal(reply.ok, true, reply.error);
+  assert.equal(editor.textContent, "abijklcdefgh");
+  assert.equal(env.pageMap[1].window.getSelection().anchorNode, editor);
+  assert.equal(env.pageMap[1].window.getSelection().anchorOffset, 6);
 });
 
 test("logo client tanpa ikon diambil dari favicon situs resminya dan di-cache", async () => {

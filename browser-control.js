@@ -653,6 +653,34 @@ async function bcRunAgent(tabId, action, payload) {
   return result;
 }
 
+// Yield between small typing batches from the extension service worker,
+// never from the page context (whose timers may be throttled in background tabs).
+async function bcTypeText(tabId, ref, text, submit) {
+  const chars = Array.from(String(text));
+  const batchSize = 2;
+  if (chars.length <= batchSize) {
+    return bcRunAgent(tabId, "type", { ref, text: String(text), submit: Boolean(submit) });
+  }
+  const info = await bcRunAgent(tabId, "type-info", { ref });
+  if (!info.textEntry) {
+    return bcRunAgent(tabId, "type", { ref, text: String(text), submit: Boolean(submit) });
+  }
+  let result = null;
+  const batches = Math.max(1, Math.ceil(chars.length / batchSize));
+  for (let index = 0; index < batches; index += 1) {
+    const chunk = chars.slice(index * batchSize, (index + 1) * batchSize).join("");
+    result = await bcRunAgent(tabId, "type", {
+      ref,
+      text: chunk,
+      append: index > 0,
+      finish: index === batches - 1,
+      submit: Boolean(submit) && index === batches - 1,
+    });
+    if (index < batches - 1) await bcSleep(40);
+  }
+  return result || { ok: true };
+}
+
 // Runs the agent in every frame of the tab. Frames that cannot be
 // reached (no access, gone mid-run) are left out.
 async function bcRunAgentAllFrames(tabId, action, payload) {
@@ -1081,11 +1109,12 @@ async function bcExecute(method, params) {
       await bcAttachTab(tab);
       await bcOverlay(tab.id, "point", { ref: params.ref });
       await bcOverlay(tab.id, "click-fx");
-      const typed = await bcRunAgent(tab.id, "type", {
-        ref: params.ref,
-        text: params.text === undefined || params.text === null ? "" : String(params.text),
-        submit: Boolean(params.submit),
-      });
+      const typed = await bcTypeText(
+        tab.id,
+        params.ref,
+        params.text === undefined || params.text === null ? "" : String(params.text),
+        Boolean(params.submit),
+      );
       const after = await bcSnapshotAfterAction(tab);
       return params.submit
         ? { ...after, submitted: Boolean(typed.submitted), submitVia: typed.submitVia || "none", submitButton: typed.submitButton || "" }
@@ -1421,7 +1450,11 @@ function toolsmithPageAgent(action, payload) {
 
   function isHidden(el) {
     if (el.hidden) return true;
-    if (attr(el, "aria-hidden") === "true") return true;
+    // Some sites (notably YouTube) mark pointer-clickable thumbnail anchors
+    // aria-hidden and tabindex=-1 to keep them out of keyboard navigation.
+    // Keep real href anchors actionable; computed visibility is still checked below.
+    if (attr(el, "aria-hidden") === "true" &&
+        !(tagOf(el) === "a" && hasAttr(el, "href") && !!attr(el, "href"))) return true;
     if (tagOf(el) === "input" && (attr(el, "type") || "").toLowerCase() === "hidden") return true;
     var style = null;
     try {
@@ -1955,9 +1988,17 @@ function toolsmithPageAgent(action, payload) {
       else setTimeout(resolve, 16);
     });
   }
-  function keyEvent(type, key, code, keyCode) {
+  function keyEvent(type, key, code, keyCode, shiftKey) {
     return new KeyboardEvent(type, {
-      bubbles: true, cancelable: true, key: key, code: code, keyCode: keyCode, which: keyCode,
+      bubbles: true,
+      cancelable: true,
+      composed: true,
+      key: key,
+      code: code,
+      keyCode: keyCode,
+      which: keyCode,
+      charCode: type === "keypress" ? (key === "Enter" ? 13 : key.length === 1 ? key.charCodeAt(0) : 0) : 0,
+      shiftKey: Boolean(shiftKey),
     });
   }
 
@@ -2186,110 +2227,203 @@ function toolsmithPageAgent(action, payload) {
   }
 
   // ---- typing ------------------------------------------------------
-  // Text is entered one character at a time with the same events a
-  // keyboard produces (keydown, beforeinput, input, keyup), so the user
-  // sees it being typed and sites that react per keystroke work. The pace
-  // is fixed per text (no random jitter): ~35 ms per character, faster
-  // for long text so a call stays within a few seconds.
-  function wait(ms) {
-    var timer = (window && window.setTimeout) || (typeof setTimeout === "function" ? setTimeout : null);
-    return new Promise(function (resolve) {
-      if (!timer || ms <= 0) return resolve();
-      timer.call(window, resolve, ms);
-    });
-  }
-
-  function charDelay(length) {
-    if (!length) return 0;
-    return Math.max(6, Math.min(35, Math.floor(3000 / length)));
-  }
+  // Dispatch a small batch synchronously, then yield from the extension
+  // service worker before the next batch. Page timers are throttled in
+  // background tabs, so pacing must not happen in this page context.
 
   function inputEvent(type, inputType, data) {
     try {
-      return new InputEvent(type, { bubbles: true, cancelable: type === "beforeinput", inputType: inputType, data: data });
+      return new InputEvent(type, {
+        bubbles: true,
+        cancelable: type === "beforeinput",
+        composed: true,
+        inputType: inputType,
+        data: data,
+      });
     } catch (e) {
-      return new Event(type, { bubbles: true, cancelable: type === "beforeinput" });
+      return new Event(type, { bubbles: true, cancelable: type === "beforeinput", composed: true });
     }
   }
 
-  function codeForChar(ch) {
-    if (/^[a-z]$/i.test(ch)) return "Key" + ch.toUpperCase();
-    if (/^[0-9]$/.test(ch)) return "Digit" + ch;
-    if (ch === " ") return "Space";
-    return "";
+  // US keyboard layout metadata for common printable characters. Unknown
+  // Unicode characters still receive their correct key value, but no
+  // fabricated physical key/code is reported.
+  var PRINTABLE_KEYS = {
+    "-": ["Minus", 189, false], "_": ["Minus", 189, true],
+    "=": ["Equal", 187, false], "+": ["Equal", 187, true],
+    "[": ["BracketLeft", 219, false], "{": ["BracketLeft", 219, true],
+    "]": ["BracketRight", 221, false], "}": ["BracketRight", 221, true],
+    "\\": ["Backslash", 220, false], "|": ["Backslash", 220, true],
+    ";": ["Semicolon", 186, false], ":": ["Semicolon", 186, true],
+    "'": ["Quote", 222, false], '"': ["Quote", 222, true],
+    ",": ["Comma", 188, false], "<": ["Comma", 188, true],
+    ".": ["Period", 190, false], ">": ["Period", 190, true],
+    "/": ["Slash", 191, false], "?": ["Slash", 191, true],
+    "`": ["Backquote", 192, false], "~": ["Backquote", 192, true],
+    "!": ["Digit1", 49, true], "@": ["Digit2", 50, true],
+    "#": ["Digit3", 51, true], "$": ["Digit4", 52, true],
+    "%": ["Digit5", 53, true], "^": ["Digit6", 54, true],
+    "&": ["Digit7", 55, true], "*": ["Digit8", 56, true],
+    "(": ["Digit9", 57, true], ")": ["Digit0", 48, true],
+  };
+
+  function keyboardInfo(ch) {
+    if (ch === "\n") return { key: "Enter", code: "Enter", keyCode: 13, shift: false, printable: false };
+    if (ch === " ") return { key: " ", code: "Space", keyCode: 32, shift: false, printable: true };
+    if (/^[a-z]$/i.test(ch)) {
+      return { key: ch, code: "Key" + ch.toUpperCase(), keyCode: ch.toUpperCase().charCodeAt(0), shift: ch !== ch.toLowerCase(), printable: true };
+    }
+    if (/^[0-9]$/.test(ch)) return { key: ch, code: "Digit" + ch, keyCode: ch.charCodeAt(0), shift: false, printable: true };
+    var mapped = PRINTABLE_KEYS[ch];
+    if (mapped) return { key: ch, code: mapped[0], keyCode: mapped[1], shift: mapped[2], printable: true };
+    return { key: ch, code: "", keyCode: 0, shift: false, printable: true };
+  }
+
+  function textValue(el) {
+    return el.isContentEditable ? String(el.textContent || "") : String(el.value || "");
+  }
+
+  function selectionRange(el) {
+    var length = textValue(el).length;
+    try {
+      if (typeof el.selectionStart === "number" && typeof el.selectionEnd === "number") {
+        return {
+          start: Math.max(0, Math.min(length, el.selectionStart)),
+          end: Math.max(0, Math.min(length, el.selectionEnd)),
+        };
+      }
+    } catch (e) { /* unsupported input type */ }
+    return { start: length, end: length };
+  }
+
+  function setCaret(el, position) {
+    if (!el.setSelectionRange) return;
+    try { el.setSelectionRange(position, position); } catch (e) { /* unsupported input type */ }
   }
 
   function clearField(el) {
+    var before = textValue(el);
     if (el.isContentEditable) {
-      if (!collapse(el.textContent)) return;
-      var cleared = false;
+      if (!before) return;
       try {
         var range = document.createRange();
         range.selectNodeContents(el);
         var sel = window.getSelection();
         sel.removeAllRanges();
         sel.addRange(range);
-        cleared = document.execCommand && document.execCommand("delete", false);
-      } catch (e) { /* fall back below */ }
-      if (!cleared) {
-        el.textContent = "";
-        dispatch(el, inputEvent("input", "deleteContentBackward", null));
-      }
-      return;
+      } catch (e) { /* use text fallback */ }
+    } else {
+      try {
+        if (el.setSelectionRange) el.setSelectionRange(0, before.length);
+      } catch (e) { /* unsupported input type */ }
     }
-    if (!String(el.value || "")) return;
-    setNativeValue(el, "");
-    dispatch(el, inputEvent("input", "deleteContentBackward", null));
+
+    var beforeEvent = inputEvent("beforeinput", "deleteContent", null);
+    dispatch(el, beforeEvent);
+    if (beforeEvent.defaultPrevented) return;
+    if (el.isContentEditable) {
+      var cleared = false;
+      try { cleared = !!(document.execCommand && document.execCommand("delete", false)); }
+      catch (e) { cleared = false; }
+      if (cleared) return; // execCommand dispatches the input event itself.
+      el.textContent = "";
+      try {
+        var selection = window.getSelection();
+        if (selection && selection.collapse) selection.collapse(el, 0);
+      } catch (e) { /* no selection API */ }
+    } else {
+      setNativeValue(el, "");
+      setCaret(el, 0);
+    }
+    dispatch(el, inputEvent("input", "deleteContent", null));
+  }
+
+  function insertAtContentEditableCaret(el, ch) {
+    var selection = window.getSelection ? window.getSelection() : null;
+    if (selection && selection.rangeCount) {
+      var range = selection.getRangeAt(0);
+      var anchor = selection.anchorNode;
+      if (anchor && (anchor === el || (el.contains && el.contains(anchor)))) {
+        range.deleteContents();
+        var node = document.createTextNode(ch);
+        range.insertNode(node);
+        range.setStartAfter(node);
+        range.collapse(true);
+        selection.removeAllRanges();
+        selection.addRange(range);
+        return true;
+      }
+    }
+    // Last-resort fallback when the browser exposes no usable selection.
+    el.textContent = String(el.textContent || "") + ch;
+    return true;
+  }
+
+  function insertText(el, ch, inputType) {
+    if (el.isContentEditable) {
+      var done = false;
+      try {
+        done = !!(document.execCommand && document.execCommand(
+          ch === "\n" ? "insertLineBreak" : "insertText",
+          false,
+          ch,
+        ));
+      } catch (e) { done = false; }
+      if (done) return; // execCommand dispatches the input event itself.
+      insertAtContentEditableCaret(el, ch);
+    } else {
+      var value = String(el.value || "");
+      var selected = selectionRange(el);
+      var next = value.slice(0, selected.start) + ch + value.slice(selected.end);
+      setNativeValue(el, next);
+      setCaret(el, selected.start + ch.length);
+    }
+    dispatch(el, inputEvent("input", inputType, ch === "\n" ? null : ch));
   }
 
   function insertChar(el, ch) {
     var multiline = el.isContentEditable || tagOf(el) === "textarea";
-    if (ch === "\r") return;
-    if (ch === "\n" && !multiline) return;
+    if (ch === "\r" || (ch === "\n" && !multiline)) return;
     var inputType = ch === "\n" ? "insertLineBreak" : "insertText";
-    var key = ch === "\n" ? "Enter" : ch;
-    var code = ch === "\n" ? "Enter" : codeForChar(ch);
-    var keyCode = ch === "\n" ? 13 : ch.toUpperCase().charCodeAt(0);
-    dispatch(el, keyEvent("keydown", key, code, keyCode));
-    dispatch(el, keyEvent("keypress", key, code, ch === "\n" ? 13 : ch.charCodeAt(0)));
-    var before = el.isContentEditable ? el.textContent : String(el.value || "");
-    dispatch(el, inputEvent("beforeinput", inputType, ch === "\n" ? null : ch));
-    var after = el.isContentEditable ? el.textContent : String(el.value || "");
-    if (after === before) {
-      if (el.isContentEditable) {
-        var done = false;
-        try {
-          done = document.execCommand && document.execCommand(ch === "\n" ? "insertLineBreak" : "insertText", false, ch);
-        } catch (e) { done = false; }
-        if (!done) {
-          el.textContent = String(el.textContent || "") + ch;
-          dispatch(el, inputEvent("input", inputType, ch));
-        }
-      } else {
-        setNativeValue(el, String(el.value || "") + ch);
-        dispatch(el, inputEvent("input", inputType, ch === "\n" ? null : ch));
+    var info = keyboardInfo(ch);
+    var keydown = keyEvent("keydown", info.key, info.code, info.keyCode, info.shift);
+    dispatch(el, keydown);
+    if (keydown.defaultPrevented) {
+      dispatch(el, keyEvent("keyup", info.key, info.code, info.keyCode, info.shift));
+      return;
+    }
+
+    if (info.printable || ch === "\n") {
+      var legacyCharCode = ch === "\n" ? 13 : ch.length === 1 ? ch.charCodeAt(0) : 0;
+      var keypress = keyEvent("keypress", info.key, info.code, legacyCharCode, info.shift);
+      dispatch(el, keypress);
+      if (keypress.defaultPrevented) {
+        dispatch(el, keyEvent("keyup", info.key, info.code, info.keyCode, info.shift));
+        return;
       }
     }
-    dispatch(el, keyEvent("keyup", key, code, keyCode));
+
+    var before = textValue(el);
+    var beforeEvent = inputEvent("beforeinput", inputType, ch === "\n" ? null : ch);
+    dispatch(el, beforeEvent);
+    if (!beforeEvent.defaultPrevented && textValue(el) === before) {
+      insertText(el, ch, inputType);
+    }
+    dispatch(el, keyEvent("keyup", info.key, info.code, info.keyCode, info.shift));
   }
 
-  function typeInto(el, text) {
+  function typeInto(el, text, options) {
+    options = options || {};
     if (el.focus) {
       try { el.focus(); } catch (e) { /* not focusable */ }
     }
-    clearField(el);
+    if (!options.append) clearField(el);
     var chars = Array.from(String(text));
-    var delay = charDelay(chars.length);
-    var index = 0;
-    function next() {
-      if (index >= chars.length) {
-        if (!el.isContentEditable) dispatch(el, new Event("change", { bubbles: true, cancelable: true }));
-        return Promise.resolve();
-      }
-      insertChar(el, chars[index++]);
-      return wait(delay).then(next);
+    for (var i = 0; i < chars.length; i++) insertChar(el, chars[i]);
+    if (options.finish !== false && !el.isContentEditable) {
+      dispatch(el, new Event("change", { bubbles: true, cancelable: true }));
     }
-    return next();
+    return Promise.resolve();
   }
 
   // ---- submit ------------------------------------------------------
@@ -2365,7 +2499,18 @@ function toolsmithPageAgent(action, payload) {
     return { submitted: false, via: "none" };
   }
 
-  function typeRef(ref, text, submit) {
+  function typeInfo(ref) {
+    var el = elementForRef(ref);
+    var tag = tagOf(el);
+    var kind = tag === "input" ? inputType(el) : "";
+    return {
+      ok: true,
+      textEntry: Boolean(el.isContentEditable || tag === "textarea" ||
+        (tag === "input" && kind !== "checkbox" && kind !== "radio")),
+    };
+  }
+
+  function typeRef(ref, text, submit, append, finish) {
     var el = elementForRef(ref);
     var tag = tagOf(el);
     if (el.focus) {
@@ -2416,7 +2561,7 @@ function toolsmithPageAgent(action, payload) {
         }
       }
     } else if (el.isContentEditable || tag === "input" || tag === "textarea") {
-      return typeInto(el, text).then(function () {
+      return typeInto(el, text, { append: Boolean(append), finish: finish !== false }).then(function () {
         if (!submit) return { ok: true };
         var sent = submitFrom(el);
         return { ok: true, submitted: sent.submitted, submitVia: sent.via, submitButton: sent.button || "" };
@@ -2901,7 +3046,8 @@ function toolsmithPageAgent(action, payload) {
 
   function runAction() {
     if (action === "fill-credential") return settle(fillCredential(payload));
-    if (action === "type") return settle(typeRef(payload.ref, payload.text, payload.submit));
+    if (action === "type-info") return typeInfo(payload.ref);
+    if (action === "type") return settle(typeRef(payload.ref, payload.text, payload.submit, payload.append, payload.finish));
     if (action === "snapshot") return snapshot();
     if (action === "inspect") return inspectDom(payload || {});
     if (action === "scroll") return settle(scrollAction(payload));

@@ -1,0 +1,57 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Run tests
+        run: bun test
+
+      - name: Package release archive
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          VERSION="${TAG#v}"
+          MANIFEST_VERSION=$(bun -e "console.log(require('./manifest.json').version)")
+          if [ "$VERSION" != "$MANIFEST_VERSION" ]; then
+            echo "Tag $TAG does not match manifest.json version $MANIFEST_VERSION" >&2
+            exit 1
+          fi
+
+          STAGE="toolsmith-extension-${VERSION}"
+          mkdir -p "$STAGE"
+          cp -r manifest.json background.js browser-control.js chat-sites.js \
+            chat-sites-options.js content.css content.js dialog-hook.js \
+            dropdown.js icons icons.js LICENSE logo.svg NOTICE options.html \
+            options.js popup.html popup.js README.md server-aliases.js \
+            theme.css THIRD_PARTY_LICENSES ui.css "$STAGE/"
+
+          ASSET="toolsmith-extension-${VERSION}.zip"
+          zip -r "$ASSET" "$STAGE"
+          sha256sum "$ASSET" > SHA256SUMS
+
+          echo "ASSET=$ASSET" >> "$GITHUB_ENV"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            ${{ env.ASSET }}
+            SHA256SUMS
+          generate_release_notes: true

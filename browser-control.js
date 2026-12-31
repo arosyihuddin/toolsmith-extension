@@ -1000,6 +1000,26 @@ async function bcExecute(method, params) {
       await bcAttachTab(fresh, { created: true, groupId });
       return { ...bcTabInfo(fresh), ...(groupId !== null ? { groupId } : {}) };
     }
+    case "tabs.group": {
+      // Adopt a tab Toolsmith opened outside the extension (for example a
+      // Brave container tab launched from the CLI) into the Toolsmith group.
+      const tab = await bcResolveTab(params.tabId);
+      const record = await bcTabRecord(tab.id).catch(() => null);
+      if (record && record.state === "user") {
+        return { ...bcTabInfo(tab), grouped: false, reason: "Tab sedang dikendalikan pengguna sendiri." };
+      }
+      const config = await bcLoadConfig().catch(() => ({}));
+      if (config && config.groupTabs === false) {
+        return { ...bcTabInfo(tab), grouped: false, reason: "Pengaturan groupTabs mati." };
+      }
+      const groupId = await bcGroupTab(tab);
+      if (groupId === null) {
+        return { ...bcTabInfo(tab), grouped: false, reason: "Tab group tidak tersedia di browser ini." };
+      }
+      const fresh = (await chrome.tabs.get(tab.id).catch(() => tab)) || tab;
+      await bcAttachTab(fresh, { created: true, groupId });
+      return { ...bcTabInfo(fresh), grouped: true, groupId };
+    }
     case "done": {
       const groupId = Number(params.groupId);
       if (!Number.isSafeInteger(groupId) || groupId <= 0) {
@@ -3128,6 +3148,7 @@ const BC_USER_BLOCKED = new Set([
 
 const BC_METHOD_LABELS = {
   "tabs.new": "Membuka tab baru",
+  "tabs.group": "Memasukkan tab ke grup Toolsmith",
   "tabs.close": "Menutup tab",
   "tabs.select": "Berpindah tab",
   navigate: "Membuka alamat",

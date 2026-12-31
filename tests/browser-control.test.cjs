@@ -1097,6 +1097,41 @@ test("grup bisa dimatikan lewat pengaturan groupTabs", async () => {
   assert.equal(env.tabList.find((t) => t.id === reply.result.tabId).groupId, undefined);
 });
 
+test("tabs.group memasukkan tab yang dibuka di luar extension ke grup Toolsmith", async () => {
+  const env = setup();
+  await flush();
+  const socket = await env.enableAndAuth();
+  // Tab 1 was opened by the user (for example via the Brave CLI container
+  // switch), so it starts outside the group.
+  assert.equal(env.tabList.find((t) => t.id === 1).groupId, undefined);
+  const reply = await env.command(socket, "tabs.group", { tabId: 1 });
+  assert.equal(reply.ok, true, reply.error);
+  assert.equal(reply.result.grouped, true);
+  assert.ok(reply.result.groupId !== undefined);
+  assert.equal(env.tabList.find((t) => t.id === 1).groupId, reply.result.groupId);
+  assert.equal(env.stored.browserTabs["1"].groupId, reply.result.groupId);
+  assert.equal(env.stored.browserTabs["1"].created, true);
+  const listed = await env.command(socket, "tabs.list");
+  assert.equal(listed.result.find((tab) => tab.tabId === 1).groupId, reply.result.groupId);
+});
+
+test("tabs.group menghormati pengaturan groupTabs mati", async () => {
+  const env = setup({ config: { enabled: false, serverId: "srv1", groupTabs: false } });
+  await flush();
+  await env.chrome.storage.local.set({ browserControl: { enabled: true, serverId: "srv1", groupTabs: false } });
+  await flush();
+  const socket = env.sockets[env.sockets.length - 1];
+  socket.open();
+  await flush();
+  socket.message({ type: "auth_ok" });
+  await flush();
+  const reply = await env.command(socket, "tabs.group", { tabId: 1 });
+  assert.equal(reply.ok, true, reply.error);
+  assert.equal(reply.result.grouped, false);
+  assert.match(reply.result.reason, /groupTabs/);
+  assert.equal(env.tabList.find((t) => t.id === 1).groupId, undefined);
+});
+
 test("pengguna mengambil alih tab: aksi yang mengubah halaman ditolak, membaca tetap boleh", async () => {
   const env = setup();
   await flush();

@@ -938,6 +938,29 @@ test("snapshot mengekspos anchor href aria-hidden sebagai target klik", async ()
   assert.equal(page.window.__toolsmithRefs[ref], anchor, "ref harus menunjuk ke anchor thumbnail");
 });
 
+test("snapshot region tabindex tetap mengekspos composer contenteditable di dalamnya", async () => {
+  const composer = el("div", {
+    contenteditable: "true",
+    role: "textbox",
+    "aria-label": "Tanya ChatGPT",
+    tabindex: "0",
+  }, [""]);
+  const region = el("div", { role: "region", "aria-label": "Percakapan", tabindex: "0" }, [
+    el("button", {}, ["Salin"]),
+    el("form", {}, [composer]),
+  ]);
+  const page = makePage([el("main", {}, [region])], "https://chatgpt.com/c/contoh");
+  const env = setup({ pages: { 1: page } });
+  await flush();
+  const socket = await env.enableAndAuth();
+
+  const snap = await env.command(socket, "snapshot");
+  assert.match(snap.result.snapshot, /- region "Percakapan" \[ref=e\d+\]/);
+  assert.match(snap.result.snapshot, /- button "Salin" \[ref=e\d+\]/);
+  const ref = refOf(snap.result.snapshot, "Tanya ChatGPT");
+  assert.equal(page.window.__toolsmithRefs[ref], composer, "ref harus menunjuk ke composer contenteditable");
+});
+
 test("inspect DOM mengembalikan atribut elemen dan rantai ancestor tanpa mengubah halaman", async () => {
   const anchor = el("a", { href: "https://www.youtube.com/watch?v=video123", id: "thumbnail", tabindex: "-1" }, ["Thumbnail"]);
   const thumbnail = el("ytd-thumbnail", { class: "style-scope ytd-rich-grid-media" }, [anchor]);

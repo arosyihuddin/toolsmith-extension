@@ -1876,6 +1876,19 @@ function toolsmithPageAgent(action, payload) {
             if (!push(optLine)) return;
           }
         }
+        // A container that is only "interactive" because it is focusable
+        // (tabindex, e.g. ChatGPT's role=region transcript scroller) must
+        // not swallow its descendants: the composer and message buttons
+        // live inside it. Keep its ref (useful for scrolling) and still
+        // traverse children that contain interactive elements.
+        if (!INTERACTIVE_ROLES[role] && !el.isContentEditable &&
+            hasInteractiveDescendant(el)) {
+          var containerChildren = renderedChildren(el);
+          for (var c = 0; c < containerChildren.length; c++) {
+            visit(containerChildren[c], depth + 1);
+            if (truncated) return;
+          }
+        }
         return;
       }
 

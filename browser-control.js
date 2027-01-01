@@ -573,6 +573,7 @@ function bcWaitForLoad(tabId, timeoutMs) {
 const BC_FRAME_REF = /^f(\d+):(e\d+)$/;
 const BC_REF_KEYS = ["ref", "from", "to", "usernameRef"];
 const BC_AGENT_TIMEOUT_MS = 45_000;
+const BC_TYPE_TIMEOUT_MS = 5 * 60_000;
 const BC_MAX_FRAMES = 20;
 const BC_SNAPSHOT_TOTAL_CHARS = 40_000;
 
@@ -618,19 +619,19 @@ function bcTakeDialogs(tabId) {
   return list;
 }
 
-function bcWithTimeout(promise, tabId) {
+function bcWithTimeout(promise, tabId, timeoutMs = BC_AGENT_TIMEOUT_MS) {
   let timer;
   const timeout = new Promise((_, reject) => {
     timer = setTimeout(() => reject(new Error(
-      `Halaman di tab ${tabId} tidak merespons dalam ${BC_AGENT_TIMEOUT_MS / 1000} detik. ` +
+      `Halaman di tab ${tabId} tidak merespons dalam ${timeoutMs / 1000} detik. ` +
         "Bisa jadi ada dialog bawaan browser (alert, confirm, prompt) yang terbuka sebelum Toolsmith " +
         "menanganinya; tutup dialog itu di browser, lalu coba lagi.",
-    )), BC_AGENT_TIMEOUT_MS);
+    )), timeoutMs);
   });
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
 
-async function bcRunAgent(tabId, action, payload) {
+async function bcRunAgent(tabId, action, payload, timeoutMs = BC_AGENT_TIMEOUT_MS) {
   const framed = bcFramePayload(payload);
   const mode = await bcDialogMode(tabId);
   let results;
@@ -639,7 +640,7 @@ async function bcRunAgent(tabId, action, payload) {
       target: framed.frameId ? { tabId, frameIds: [framed.frameId] } : { tabId },
       func: toolsmithPageAgent,
       args: [action, { ...framed.payload, _dialogMode: mode }],
-    }), tabId);
+    }), tabId, timeoutMs);
   } catch (err) {
     if (/tidak merespons/.test(String(err && err.message))) throw err;
     if (framed.frameId && /frame|No frame/i.test(String(err && err.message))) {
@@ -663,11 +664,11 @@ async function bcTypeText(tabId, ref, text, submit) {
   const chars = Array.from(String(text));
   const batchSize = 2;
   if (chars.length <= batchSize) {
-    return bcRunAgent(tabId, "type", { ref, text: String(text), submit: Boolean(submit) });
+    return bcRunAgent(tabId, "type", { ref, text: String(text), submit: Boolean(submit) }, BC_TYPE_TIMEOUT_MS);
   }
-  const info = await bcRunAgent(tabId, "type-info", { ref });
+  const info = await bcRunAgent(tabId, "type-info", { ref }, BC_TYPE_TIMEOUT_MS);
   if (!info.textEntry) {
-    return bcRunAgent(tabId, "type", { ref, text: String(text), submit: Boolean(submit) });
+    return bcRunAgent(tabId, "type", { ref, text: String(text), submit: Boolean(submit) }, BC_TYPE_TIMEOUT_MS);
   }
   let result = null;
   const batches = Math.max(1, Math.ceil(chars.length / batchSize));
@@ -679,7 +680,7 @@ async function bcTypeText(tabId, ref, text, submit) {
       append: index > 0,
       finish: index === batches - 1,
       submit: Boolean(submit) && index === batches - 1,
-    });
+    }, BC_TYPE_TIMEOUT_MS);
     if (index < batches - 1) await bcSleep(40);
   }
   return result || { ok: true };

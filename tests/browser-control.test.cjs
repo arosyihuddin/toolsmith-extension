@@ -1532,6 +1532,22 @@ test("type mengetik per karakter dengan event keyboard, menghapus isi lama dulu"
   );
 });
 
+test("browser_type memakai timeout lima menit untuk menunggu page agent", async () => {
+  const env = setup();
+  let scriptCount = 0;
+  env.chrome.scripting.executeScript = async () => {
+    scriptCount += 1;
+    if (scriptCount === 1) return [{ result: { textEntry: true } }];
+    return new Promise(() => {});
+  };
+  assert.equal(runInContext("BC_TYPE_TIMEOUT_MS", env.context), 300_000);
+  const pending = runInContext('bcTypeText(1, "e1", "prompt panjang", false)', env.context);
+  pending.catch(() => {});
+  await flush();
+  const timeout = [...env.timers.timers.values()].find((timer) => timer.due === 300_000);
+  assert.ok(timeout, "type-info/type batch must schedule the five-minute timeout");
+});
+
 test("type mempertahankan event per karakter untuk autocomplete", async () => {
   const input = el("input", { type: "text", "aria-label": "Autocomplete" });
   const observed = [];
